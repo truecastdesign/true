@@ -15,11 +15,18 @@ namespace True;
  */
 class TaskScheduler
 {
+	public const DEFAULT_DATABASE = BP . '/app/data/scheduled-tasks.sqlite';
+
 	private \PDO $pdo;
 	private array $objects = [];
 
 	public function __construct(string $databaseFile)
 	{
+		$dir = dirname($databaseFile);
+		if (!is_dir($dir) && !@mkdir($dir, 0750, true) && !is_dir($dir)) {
+			throw new \RuntimeException("Cannot create task database directory: $dir");
+		}
+
 		try {
 			$this->pdo = new \PDO('sqlite:' . $databaseFile);
 			$this->pdo->setAttribute(\PDO::ATTR_ERRMODE, \PDO::ERRMODE_EXCEPTION);

@@ -10,7 +10,7 @@ If your task scripts need access to any objects, you can use the passObjects met
 You can change the path to the database if needed and it will automatically be created the first time the script runs.
 
 ```php
-$App->TaskQueue = new True\TaskQueue(BP.'/data/tasks.sqlite');
+$App->TaskQueue = new True\TaskQueue(BP.'/app/data/tasks.sqlite');
 
 $App->TaskQueue->passObjects(['App'=>$App]);
 ```

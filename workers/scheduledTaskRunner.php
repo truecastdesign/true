@@ -37,12 +37,7 @@ if (file_exists(BP . '/app/config/site.ini')) {
 	$App->load('site.ini');
 }
 
-$dbFile = BP . '/app/data/scheduled-tasks.sqlite';
-if (!is_dir(dirname($dbFile))) {
-	@mkdir(dirname($dbFile), 0755, true);
-}
-
-$App->TaskScheduler = new \True\TaskScheduler($dbFile);
+$App->TaskScheduler = new \True\TaskScheduler(\True\TaskScheduler::DEFAULT_DATABASE);
 $App->TaskScheduler->passObjects(['App' => $App]);
 
 $results = $App->TaskScheduler->runDue();
