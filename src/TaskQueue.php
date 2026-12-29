@@ -5,12 +5,10 @@ namespace True;
  * Task Queue
  * 
  * @author Daniel Baldwin <danielbaldwin@gmail.com>
- * @version 1.2.4
+ * @version 1.3
  */
-class TaskQueue
+class TaskQueue 
 {
-	public const DEFAULT_DATABASE = BP . '/app/data/tasks.sqlite';
-
 	private $pdo;
 	private $objects = []; // Array to store passed objects
 
@@ -18,14 +16,11 @@ class TaskQueue
 
 	public function __construct($databaseFile) 
 	{
-		$dir = dirname($databaseFile);
-		if (!is_dir($dir) && !@mkdir($dir, 0750, true) && !is_dir($dir)) {
-			throw new \RuntimeException("Cannot create task database directory: $dir");
-		}
-
 		try {
 			$this->pdo = new \PDO("sqlite:" . $databaseFile);
 			$this->pdo->setAttribute(\PDO::ATTR_ERRMODE, \PDO::ERRMODE_EXCEPTION);
+			$this->pdo->exec('PRAGMA busy_timeout = 5000');
+			$this->pdo->exec('PRAGMA journal_mode = WAL');
 			$this->initializeDatabase();
 		} catch (\PDOException $e) {
 			throw new \Exception("Connection failed: " . $e->getMessage());
@@ -63,13 +58,6 @@ class TaskQueue
 			$this->objects[$key] = $object;
   	}
 
-	private function executeTask($taskFile, $taskData)
-	{
-		extract($this->objects, EXTR_SKIP);
-		if (is_array($taskData)) extract($taskData, EXTR_SKIP);
-		require $taskFile;
-	}
-
 	public function runTasks()
 	{
 		$stmt = $this->pdo->query("SELECT * FROM tasks WHERE status = 'pending'");
@@ -80,10 +68,12 @@ class TaskQueue
 			$taskId = $task['id'];
 
 			try {
-				$stmt = $this->pdo->prepare("UPDATE tasks SET status = ? WHERE id = ?");
-    			$stmt->execute(['processing', $taskId]);
+				$stmt = $this->pdo->prepare("UPDATE tasks SET status = 'processing' WHERE id = ? AND status = 'pending'");
+    			$stmt->execute([$taskId]);
+				if ($stmt->rowCount() === 0) continue; // Already claimed by another worker
 			} catch (\PDOException $e) {
 				error_log("Change the status to processing for task ID $taskId: " . $e->getMessage(), 3, BP.'/php-error.log');
+				continue;
 			}
 	
 			$taskData = json_decode($task['variables'], true);
@@ -93,9 +83,18 @@ class TaskQueue
 			else
 				$taskFile = BP.'/app/tasks/'.$task['script'];
 
+			if (is_array($taskData))
+				extract($taskData);
+
+			// $fileExists = file_exists($taskFile) ? "true" : "false";
+
+			// error_log(PHP_EOL."Task file: $taskFile $fileExists ".print_r($taskData, true), 3, BP.'/php-error.log');
+	
 			try {
-				if (is_file($taskFile)) {
-					$this->executeTask($taskFile, $taskData);
+				if (file_exists($taskFile)) {
+					extract($this->objects); // Make all passed objects available in the scope of the included file
+
+					require_once $taskFile;
 
 					try {
 						$stmt = $this->pdo->prepare("DELETE FROM tasks WHERE id = ?");

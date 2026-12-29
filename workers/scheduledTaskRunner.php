@@ -1,31 +1,41 @@
 #!/usr/bin/env php
 <?php
 /**
- * TaskScheduler runner — self-contained.
+ * TaskScheduler runner — self-contained, single-instance (non-blocking flock).
  *
  * Cron line (run once a minute):
  *   * * * * * /usr/bin/php /path/to/project/vendor/truecastdesign/true/workers/scheduledTaskRunner.php >> /path/to/project/logs/scheduler.log 2>&1
- *
- * What the runner does, in order:
- *   1. Resolves BP as four directories up from this file (project root).
- *   2. Loads the project's composer autoload.
- *   3. Creates a fresh \True\App and loads site.ini if it exists.
- *   4. Opens (or creates) the scheduler's SQLite DB at BP/app/data/scheduled-tasks.sqlite.
- *   5. Passes $App into the scheduler so task scripts can use it.
- *   6. Runs every task whose next_run is in the past.
- *
- * Inside each task script you have:
- *   - $App                    — the bootstrapped True\App instance
- *   - any variables passed via addTask()
- *
- * Tasks that need additional services (DB connections, view objects, custom
- * config) should set those up themselves at the top of the task file.
+ * 
+ * @version 1.1
  */
 
 error_reporting(E_ALL);
 ini_set('display_errors', '1');
+@set_time_limit(240);
 
 define('BP', dirname(__DIR__, 4));
+
+// Prevent overlapping runs: if an earlier cron invocation is still running,
+// exit immediately without touching the database or spawning more work.
+$lockDir = BP . '/app/data';
+if (!is_dir($lockDir)) {
+	@mkdir($lockDir, 0755, true);
+}
+$lockFile = $lockDir . '/.scheduledTaskRunner.lock';
+$lockFp = @fopen($lockFile, 'c+');
+if ($lockFp === false || !@flock($lockFp, LOCK_EX | LOCK_NB)) {
+	if (is_resource($lockFp)) @fclose($lockFp);
+	exit(0);
+}
+@ftruncate($lockFp, 0);
+@fwrite($lockFp, (string) getmypid() . "\n");
+@fflush($lockFp);
+register_shutdown_function(static function () use ($lockFp): void {
+	if (is_resource($lockFp)) {
+		@flock($lockFp, LOCK_UN);
+		@fclose($lockFp);
+	}
+});
 
 require_once BP . '/vendor/autoload.php';
 if (file_exists(BP . '/vendor/truecastdesign/true/src/Exceptions.php')) {
@@ -37,8 +47,24 @@ if (file_exists(BP . '/app/config/site.ini')) {
 	$App->load('site.ini');
 }
 
-$App->TaskScheduler = new \True\TaskScheduler(\True\TaskScheduler::DEFAULT_DATABASE);
+// Connect the database the same way the site's init.php does, so tasks can
+// use $App->db like any page.
+if (file_exists(BP . '/app/config/MySQL.ini')) {
+	try {
+		$dbConfig = $App->getConfig('MySQL.ini');
+		if (is_object($dbConfig) && !empty($dbConfig->driver) && !empty($dbConfig->host) && !empty($dbConfig->database)) {
+			$App->db = new \Truecast\Hopper($dbConfig);
+		}
+	} catch (\Throwable $e) {
+		fwrite(STDERR, '[' . date('Y-m-d H:i:s') . '] scheduledTaskRunner: database connection failed: ' . $e->getMessage() . PHP_EOL);
+	}
+}
+
+$dbFile = BP . '/app/data/scheduled-tasks.sqlite';
+
+$App->TaskScheduler = new \True\TaskScheduler($dbFile);
 $App->TaskScheduler->passObjects(['App' => $App]);
+$App->TaskScheduler->resetStuckTasks(300);
 
 $results = $App->TaskScheduler->runDue();
 foreach ($results as $r) {

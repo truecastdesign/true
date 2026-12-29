@@ -11,25 +11,20 @@ namespace True;
  * is invoked once a minute by cron and asks this class to run any due tasks.
  *
  * @author Daniel Baldwin <danielbaldwin@gmail.com>
- * @version 1.0.0
+ * @version 1.1
  */
 class TaskScheduler
 {
-	public const DEFAULT_DATABASE = BP . '/app/data/scheduled-tasks.sqlite';
-
 	private \PDO $pdo;
 	private array $objects = [];
 
 	public function __construct(string $databaseFile)
 	{
-		$dir = dirname($databaseFile);
-		if (!is_dir($dir) && !@mkdir($dir, 0750, true) && !is_dir($dir)) {
-			throw new \RuntimeException("Cannot create task database directory: $dir");
-		}
-
 		try {
 			$this->pdo = new \PDO('sqlite:' . $databaseFile);
 			$this->pdo->setAttribute(\PDO::ATTR_ERRMODE, \PDO::ERRMODE_EXCEPTION);
+			$this->pdo->exec('PRAGMA busy_timeout = 5000');
+			$this->pdo->exec('PRAGMA journal_mode = WAL');
 			$this->initializeDatabase();
 		} catch (\PDOException $e) {
 			throw new \Exception('Connection failed: ' . $e->getMessage());
