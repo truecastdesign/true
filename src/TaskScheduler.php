@@ -15,6 +15,8 @@ namespace True;
  */
 class TaskScheduler
 {
+	public const DEFAULT_DATABASE = BP . '/app/data/scheduled-tasks.sqlite';
+
 	private \PDO $pdo;
 	private array $objects = [];
 

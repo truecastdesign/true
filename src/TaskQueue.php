@@ -9,6 +9,8 @@ namespace True;
  */
 class TaskQueue 
 {
+	public const DEFAULT_DATABASE = BP . '/app/data/tasks.sqlite';
+
 	private $pdo;
 	private $objects = []; // Array to store passed objects
 

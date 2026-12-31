@@ -4,7 +4,7 @@ namespace True;
 /**
  * Request object
  * 
- * @version v1.5.4
+ * @version v1.5.5
  * 
  * Available keys
  * method # GET,POST,etc
@@ -156,10 +156,8 @@ class Request
 					case 'application/json':
 					case 'application/ld+json':
 					case 'application/activity+json':
-					case 'application/octet-stream':
 						$parsedData = json_decode($requestBody);
-						if (json_last_error() !== JSON_ERROR_NONE) {
-							error_log("JSON parsing error: " . json_last_error_msg());
+						if (json_last_error() !== JSON_ERROR_NONE || (!is_array($parsedData) && !is_object($parsedData))) {
 							$parsedData = new \stdClass(); // Fallback to empty
 						}
 						break;
@@ -169,15 +167,18 @@ class Request
 						break;
 					case 'text/xml':
 					case 'application/xml':
+						$prevUseErrors = libxml_use_internal_errors(true);
 						$xml = simplexml_load_string($requestBody, 'SimpleXMLElement', LIBXML_NOCDATA);
+						libxml_clear_errors();
+						libxml_use_internal_errors($prevUseErrors);
 						if ($xml === false) {
-							error_log("XML parsing error");
 							$parsedData = new \stdClass();
 						} else {
 							$parsedData = json_decode(json_encode($xml)); // Convert to stdClass
 						}
 						break;
 				
+					case 'application/octet-stream':
 					case 'text/plain':
 					default:
 						// For binary or unknown, store as raw property
@@ -187,7 +188,7 @@ class Request
 			}
 
 			// Assign parsed data to the method-specific RequestData
-			if ($parsedData) {
+			if (is_array($parsedData) || is_object($parsedData)) {
 					foreach ($parsedData as $k => $v) {
 						$this->{$requestKey}->$k = $v;
 					}
