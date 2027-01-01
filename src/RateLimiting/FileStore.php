@@ -19,7 +19,7 @@ class FileStore implements StoreInterface
 {
 	public function __construct(public string $dir)
 	{
-		if (!is_dir($this->dir)) @mkdir($this->dir, 0775, true);
+		if (!is_dir($this->dir)) @mkdir($this->dir, 0750, true);
 	}
 
 	private function path(string $key): string
@@ -35,8 +35,8 @@ class FileStore implements StoreInterface
 		if (!is_file($path)) return null;
 		$raw = @file_get_contents($path);
 		if ($raw === false || $raw === '') return null;
-		$data = @unserialize($raw);
-		if (!is_array($data) || !isset($data['expires_at'], $data['value'])) return null;
+		$data = json_decode($raw, true);
+		if (!is_array($data) || !isset($data['expires_at']) || !array_key_exists('value', $data)) return null;
 		if ($data['expires_at'] !== 0 && $data['expires_at'] <= time()) {
 			@unlink($path);
 			return null;
@@ -47,8 +47,8 @@ class FileStore implements StoreInterface
 	private function write(string $path, mixed $value, int $ttl): void
 	{
 		$data = ['expires_at' => $ttl > 0 ? time() + $ttl : 0, 'value' => $value];
-		file_put_contents($path, serialize($data), LOCK_EX);
-		if (mt_rand(0, 99) === 0) $this->gc();
+		file_put_contents($path, json_encode($data), LOCK_EX);
+		if (random_int(0, 99) === 0) $this->gc();
 	}
 
 	public function get(string $key, mixed $default = null): mixed
@@ -60,10 +60,26 @@ class FileStore implements StoreInterface
 	public function add(string $key, mixed $value, int $ttl): bool
 	{
 		$path = $this->path($key);
-		$existing = $this->read($path);
-		if ($existing !== null) return false;
-		$this->write($path, $value, $ttl);
-		return true;
+		$fp = fopen($path, 'c+');
+		if (!$fp) return false;
+		try {
+			flock($fp, LOCK_EX);
+			$raw = stream_get_contents($fp);
+			$existing = ($raw !== false && $raw !== '') ? json_decode($raw, true) : null;
+			if (is_array($existing) && isset($existing['expires_at']) && array_key_exists('value', $existing)
+				&& ($existing['expires_at'] === 0 || $existing['expires_at'] > time())) {
+				return false;
+			}
+			$data = ['expires_at' => $ttl > 0 ? time() + $ttl : 0, 'value' => $value];
+			ftruncate($fp, 0);
+			rewind($fp);
+			fwrite($fp, json_encode($data));
+			fflush($fp);
+			return true;
+		} finally {
+			flock($fp, LOCK_UN);
+			fclose($fp);
+		}
 	}
 
 	public function put(string $key, mixed $value, int $ttl): void
@@ -79,15 +95,15 @@ class FileStore implements StoreInterface
 		try {
 			flock($fp, LOCK_EX);
 			$raw = stream_get_contents($fp);
-			$data = $raw !== '' ? @unserialize($raw) : null;
-			if (!is_array($data) || !isset($data['expires_at'], $data['value'])
+			$data = ($raw !== false && $raw !== '') ? json_decode($raw, true) : null;
+			if (!is_array($data) || !isset($data['expires_at']) || !array_key_exists('value', $data)
 				|| ($data['expires_at'] !== 0 && $data['expires_at'] <= time())) {
 				$data = ['expires_at' => 0, 'value' => 0];
 			}
 			$data['value'] = ((int) $data['value']) + $amount;
 			ftruncate($fp, 0);
 			rewind($fp);
-			fwrite($fp, serialize($data));
+			fwrite($fp, json_encode($data));
 			fflush($fp);
 			return (int) $data['value'];
 		} finally {
@@ -118,8 +134,8 @@ class FileStore implements StoreInterface
 		$now = time();
 		foreach (glob(rtrim($this->dir, '/') . '/*.cache') ?: [] as $file) {
 			$raw = @file_get_contents($file);
-			$data = $raw !== false && $raw !== '' ? @unserialize($raw) : null;
-			if (!is_array($data) || ($data['expires_at'] ?? 0) !== 0 && $data['expires_at'] <= $now) {
+			$data = ($raw !== false && $raw !== '') ? json_decode($raw, true) : null;
+			if (!is_array($data) || (($data['expires_at'] ?? 0) !== 0 && $data['expires_at'] <= $now)) {
 				@unlink($file);
 			}
 		}

@@ -70,7 +70,7 @@ class Clean
 		if (is_null($str))
 			return '';
 		
-		return preg_replace("/[^a-zA-Z0-9\-\_\ ]/", '', $str);
+		return preg_replace("/[^a-zA-Z0-9_]/", '', $str);
 	}
 	
 	public function creditCard($str)
@@ -280,10 +280,12 @@ class Clean
 
 	public function splitName($name)
 	{
-	    $name = trim($name);
-	    $last_name = (strpos($name, ' ') === false) ? '' : preg_replace('#.*\s([\w-]*)$#', '$1', $name);
-	    $first_name = trim( preg_replace('#'.$last_name.'#', '', $name ) );
-	    return array($first_name, $last_name);
+		$name = trim((string) $name);
+		$pos = strrpos($name, ' ');
+		if ($pos === false) {
+			return [$name, ''];
+		}
+		return [trim(substr($name, 0, $pos)), trim(substr($name, $pos + 1))];
 	}
 	
 	public function convertNum($num) 

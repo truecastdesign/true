@@ -242,7 +242,7 @@ class ByteBuffer implements \JsonSerializable, \Serializable {
      * @param string $serialized
      */
     public function unserialize($serialized) {
-        $this->_data = \unserialize($serialized);
+        $this->_data = \unserialize($serialized, ['allowed_classes' => false]);
         $this->_length = \strlen($this->_data);
     }
 
@@ -271,7 +271,7 @@ class ByteBuffer implements \JsonSerializable, \Serializable {
      */
     public function __unserialize($data) {
         if ($data && isset($data['data'])) {
-            $this->_data = \unserialize($data['data']);
+            $this->_data = \unserialize($data['data'], ['allowed_classes' => false]);
             $this->_length = \strlen($this->_data);
         }
     }

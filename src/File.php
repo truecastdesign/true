@@ -61,7 +61,12 @@ class File
 		# check for multiple files on one field
 		$this->file = $file;
 
-		$this->file['uploaded'] = isset($file['error']) && $file['error'] === UPLOAD_ERR_OK &&!empty($file['tmp_name']) && is_readable($file['tmp_name']) && filesize($file['tmp_name']) > 0;
+		$this->file['uploaded'] = isset($file['error'])
+			&& $file['error'] === UPLOAD_ERR_OK
+			&& !empty($file['tmp_name'])
+			&& is_uploaded_file($file['tmp_name'])
+			&& is_readable($file['tmp_name'])
+			&& filesize($file['tmp_name']) > 0;
 
 		if ($this->file['uploaded']) {
 			$this->file['ext'] = strtolower(pathinfo($file['name'], PATHINFO_EXTENSION));
@@ -88,11 +93,32 @@ class File
 	 */
 	public function move($path, $filename)
 	{
-		$path = rtrim($path, '/') . '/';
-		
+		if (empty($this->file['uploaded']) || empty($this->file['tmp_name']) || !is_uploaded_file($this->file['tmp_name'])) {
+			throw new \Exception("No valid uploaded file to move.");
+		}
+
+		$filename = basename(str_replace(["\0", '\\'], '', (string) $filename));
+		if ($filename === '' || $filename === '.' || $filename === '..') {
+			throw new \InvalidArgumentException("Invalid destination filename.");
+		}
+
+		$ext = strtolower(pathinfo($filename, PATHINFO_EXTENSION));
+		$blockedExts = ['php', 'phtml', 'phar', 'php3', 'php4', 'php5', 'php7', 'php8', 'pht', 'shtml', 'htaccess', 'ini'];
+		if (in_array($ext, $blockedExts, true) || str_starts_with(strtolower($filename), '.htaccess') || str_starts_with(strtolower($filename), '.user.ini')) {
+			throw new \InvalidArgumentException("Disallowed file type: $filename");
+		}
+
+		$realDir = realpath(rtrim((string) $path, '/'));
+		if ($realDir === false || !is_dir($realDir)) {
+			throw new \Exception("Destination directory does not exist.");
+		}
+
+		$dest = $realDir . DIRECTORY_SEPARATOR . $filename;
+
 		try {
-			if (!copy($this->file['tmp_name'], $path . $filename))
+			if (!move_uploaded_file($this->file['tmp_name'], $dest)) {
 				throw new \Exception("The file could not be moved to the right folder!");
+			}
 		} catch (\Throwable $e) {
 			throw new \Exception("File move failed: " . $e->getMessage(), 0, $e);
 		}

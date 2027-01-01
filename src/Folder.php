@@ -67,14 +67,19 @@ class Folder
      */
 	public static function remove($dir)
 	{
+		if (is_link($dir)) {
+			unlink($dir);
+			return;
+		}
 		if (is_dir($dir)) {
 			$objects = scandir($dir);
 			foreach ($objects as $object) {
 				if ($object != "." && $object != "..") {
-					if (is_dir($dir . DIRECTORY_SEPARATOR . $object) && !is_link($dir . "/" . $object)) {
-						self::remove($dir . DIRECTORY_SEPARATOR . $object);
+					$target = $dir . DIRECTORY_SEPARATOR . $object;
+					if (is_dir($target) && !is_link($target)) {
+						self::remove($target);
 					} else {
-							unlink($dir . DIRECTORY_SEPARATOR . $object);
+						unlink($target);
 					}
 				}
 			}
@@ -108,6 +113,9 @@ class Folder
      */
 	public static function copy($source, $destination)
 	{
+		if (is_link($source)) {
+			throw new \InvalidArgumentException("Refusing to copy symlink directory: $source");
+		}
 		if (!is_dir($destination)) {
 			mkdir($destination, 0755, true);
 		}
@@ -117,8 +125,11 @@ class Folder
 			if (($file != '.') && ($file != '..')) {
 				$sourceFile = $source . DIRECTORY_SEPARATOR . $file;
 				$destFile = $destination . DIRECTORY_SEPARATOR . $file;
+				if (is_link($sourceFile)) {
+					continue;
+				}
 				if (is_dir($sourceFile)) {
-				self::copy($sourceFile, $destFile);
+					self::copy($sourceFile, $destFile);
 				} else {
 					copy($sourceFile, $destFile);
 				}

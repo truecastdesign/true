@@ -59,9 +59,10 @@ class GoogleTagManager
 
 	private function addHTML($event, $data)
 	{
+		$jsonFlags = JSON_PRETTY_PRINT | JSON_UNESCAPED_UNICODE | JSON_PRESERVE_ZERO_FRACTION | JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT;
 		$html = '<script>'."\n";
-		$html .= 'gtag("event", "'.$event.'", '."\n";
-		$html .= json_encode($data, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_PRESERVE_ZERO_FRACTION);
+		$html .= 'gtag("event", '.json_encode((string) $event, JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT).', '."\n";
+		$html .= json_encode($data, $jsonFlags);
 		$html .= ");\n".'</script>'."\n";
 
 		return $html;

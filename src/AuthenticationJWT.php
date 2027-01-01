@@ -74,7 +74,7 @@ class AuthenticationJWT
 				'digest_alg'=>"sha512"
 			];
 			
-			$password = $PasswordGenerator->generate(5);
+			$password = bin2hex(random_bytes(32));
 
 			$pkeyRes = openssl_pkey_new($conf);
 			openssl_pkey_export($pkeyRes, $privateKey, $password, $conf);
@@ -88,6 +88,7 @@ class AuthenticationJWT
 				throw new \Exception("The public key failed to generate.");
 
 			file_put_contents($this->config->privateKeyFile, $privateKey);
+			@chmod($this->config->privateKeyFile, 0600);
 			
 			if (filesize($this->config->privateKeyFile) == 0) {
 				unlink($this->config->privateKeyFile);
@@ -131,21 +132,28 @@ class AuthenticationJWT
 		$username = trim(strip_tags($username));
 		$password = trim(strip_tags($password));
 
-		if ($this->loginAttempts->lockout_time > time()) {
-			// timeToStr expects two timestamps; passing a raw delta as $from
-			// makes the function compute abs(delta - time()) and report a
-			// 50+ year wait. Pass time() and the lockout-until timestamp.
-			throw new \Exception("Sorry, please wait ".\True\Functions::timeToStr(time(), $this->loginAttempts->lockout_time)." before logging in again.");
+		$now = time();
+		$lockoutUntil = (int) ($this->loginAttempts->lockout_time ?? 0);
+		$attemptCount = (int) ($this->loginAttempts->count ?? 0);
+
+		if ($lockoutUntil > $now) {
+			throw new \Exception("Sorry, please wait ".\True\Functions::timeToStr($now, $lockoutUntil)." before logging in again.");
 		}
 
-		# check if they have any attempts left
-		if ($this->loginAttempts->count > $this->config->attemptsAllowed) {
-			throw new \Exception("Sorry, you have had ".$this->loginAttempts->count." failed login attempts.<br>We temporarily forbid access in order to protect your private information.<br>Please wait 5 minutes before logging in again.");
+		// Reset counter once the lockout window has expired
+		if ($lockoutUntil > 0 && $lockoutUntil <= $now) {
+			$this->loginAttempts->set(["lockout_time"=>0, "count"=>0]);
+			$attemptCount = 0;
 		}
 
 		# check username and password
 		if (!$this->user->checkLogin($username, $password)) {
-			$this->loginAttempts->set(["lockout_time"=>time()]);
+			$newCount = $attemptCount + 1;
+			$nextLockout = ($newCount >= (int) $this->config->attemptsAllowed) ? ($now + 300) : 0;
+			$this->loginAttempts->set(["lockout_time"=>$nextLockout, "count"=>$newCount]);
+			if ($nextLockout > 0) {
+				throw new \Exception("Sorry, you have had ".$newCount." failed login attempts.<br>We temporarily forbid access in order to protect your private information.<br>Please wait 5 minutes before logging in again.");
+			}
 			throw new \Exception("Account not found.");
 		}
 
@@ -157,8 +165,8 @@ class AuthenticationJWT
 			$partialToken = $this->JWT->encode([
 				'userId' => $userInfo->id,
 				'status' => '2fa_pending',
-				'iat'    => time(),
-				'exp'    => time() + $this->config->ttl,
+				'iat'    => $now,
+				'exp'    => $now + 300, // 5-minute 2FA challenge window
 			], $this->config->privateKeyFile, $this->config->pemkeyPassword, $this->config->alg);
 
 			$this->setCookie($partialToken); // Set a cookie with the partial JWT
@@ -168,8 +176,8 @@ class AuthenticationJWT
 		$fullToken = $this->JWT->encode([
 			'userId' => $userInfo->id,
 			'status' => 'authenticated',
-			'iat'    => time(),
-			'exp'    => time() + $this->config->ttl,
+			'iat'    => $now,
+			'exp'    => $now + $this->config->ttl,
 		], $this->config->privateKeyFile, $this->config->pemkeyPassword, $this->config->alg);
 	
 		$this->loginAttempts->set(["lockout_time"=>0, "count"=>0]); // Reset login attempts after successful login
@@ -181,22 +189,39 @@ class AuthenticationJWT
 
 	public function verifyGoogleAuth2FA(string $twoFACode, int $userId, object $GoogleAuthenticator): bool
 	{
+		$now = time();
+		$lockoutUntil = (int) ($this->loginAttempts->lockout_time ?? 0);
+		$attemptCount = (int) ($this->loginAttempts->count ?? 0);
+
+		if ($lockoutUntil > $now) {
+			throw new \Exception("Sorry, please wait ".\True\Functions::timeToStr($now, $lockoutUntil)." before trying again.");
+		}
+
+		if ($lockoutUntil > 0 && $lockoutUntil <= $now) {
+			$this->loginAttempts->set(["lockout_time"=>0, "count"=>0]);
+			$attemptCount = 0;
+		}
+
 		$userInfo = (object) $this->user->get($userId, ['fields'=>'google2FAAuthSecret']);
-		$checkResult = $GoogleAuthenticator->verifyCode($userInfo->google2FAAuthSecret, $twoFACode, 2);
+		$checkResult = $GoogleAuthenticator->verifyCode($userInfo->google2FAAuthSecret, $twoFACode, 1);
 
 		if ($checkResult) {
+			$this->loginAttempts->set(["lockout_time"=>0, "count"=>0]);
 			// Generate a new JWT for fully authenticated session
 			$fullToken = $this->JWT->encode([
 				'userId' => $userId,
 				'status' => 'authenticated',
-				'iat'    => time(),
-				'exp'    => time() + $this->config->ttl,
+				'iat'    => $now,
+				'exp'    => $now + $this->config->ttl,
 			], $this->config->privateKeyFile, $this->config->pemkeyPassword, $this->config->alg);
 
 			$this->setCookie($fullToken);
 			return true;
 		}
-		
+
+		$newCount = $attemptCount + 1;
+		$nextLockout = ($newCount >= (int) $this->config->attemptsAllowed) ? ($now + 300) : 0;
+		$this->loginAttempts->set(["lockout_time"=>$nextLockout, "count"=>$newCount]);
 		return false;
 	}
 

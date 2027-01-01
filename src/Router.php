@@ -427,10 +427,20 @@ class Router
 	 *
 	 * @return void
 	 */
-	public function makeHttps()
+	public function makeHttps(?array $allowedHosts = null)
 	{
-		if (!array_key_exists('HTTPS', $_SERVER) and !strstr($_SERVER['HTTP_HOST'], '.test')) {
-			$location = 'https://' . $_SERVER['HTTP_HOST'] . $_SERVER['REQUEST_URI'];
+		$host = (string) ($_SERVER['HTTP_HOST'] ?? $_SERVER['SERVER_NAME'] ?? '');
+		if (!array_key_exists('HTTPS', $_SERVER) && !str_contains($host, '.test')) {
+			if (!preg_match('/^[A-Za-z0-9.\-]+(:\d+)?$/', $host)) {
+				$host = (string) ($_SERVER['SERVER_NAME'] ?? '');
+			}
+			if (is_array($allowedHosts) && !in_array(strtolower(strtok($host, ':')), array_map('strtolower', $allowedHosts), true)) {
+				header('HTTP/1.1 400 Bad Request');
+				exit;
+			}
+			$uri = str_replace(["\r", "\n", "\0"], '', (string) ($_SERVER['REQUEST_URI'] ?? '/'));
+			$uri = '/' . ltrim($uri, '/\\');
+			$location = 'https://' . $host . $uri;
 			header('HTTP/1.1 301 Moved Permanently');
 			header('Location: ' . $location);
 			exit;

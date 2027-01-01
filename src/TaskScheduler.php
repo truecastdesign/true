@@ -186,9 +186,20 @@ class TaskScheduler
 			return ['id' => $taskId, 'status' => 'skipped', 'reason' => 'already running'];
 		}
 
-		$taskFile = (strpos($task['script'], '/') === 0)
-			? $task['script']
-			: BP . '/app/tasks/' . $task['script'];
+		$script = (string) ($task['script'] ?? '');
+		$taskFile = '';
+		if ($script !== '' && !str_contains($script, "\0") && !preg_match('#^[a-zA-Z][a-zA-Z0-9+\-.]*://#', $script)) {
+			if ($script[0] === '/') {
+				$allowedRoot = realpath(BP);
+				$resolved = realpath($script);
+			} else {
+				$allowedRoot = realpath(BP . '/app/tasks');
+				$resolved = realpath(BP . '/app/tasks/' . $script);
+			}
+			if ($allowedRoot !== false && $resolved !== false && is_file($resolved) && str_starts_with($resolved, $allowedRoot . DIRECTORY_SEPARATOR)) {
+				$taskFile = $resolved;
+			}
+		}
 
 		$variables = json_decode($task['variables'] ?: 'null', true) ?: [];
 
@@ -196,15 +207,17 @@ class TaskScheduler
 		$error  = null;
 
 		try {
-			if (!file_exists($taskFile)) {
-				throw new \Exception('Task script not found: ' . $taskFile);
+			if ($taskFile === '') {
+				throw new \Exception('Task script not found or outside allowed directory: ' . $script);
 			}
 
-			// Make passed objects + per-task variables available inside the script.
-			extract($this->objects);
-			if (is_array($variables)) extract($variables);
-
-			require $taskFile;
+			// Execute inside an isolated closure so task variables cannot overwrite local state.
+			$runTask = static function (string $__taskFile, array $__objects, array $__vars): void {
+				extract($__objects, EXTR_SKIP);
+				extract($__vars, EXTR_SKIP);
+				require $__taskFile;
+			};
+			$runTask($taskFile, $this->objects, is_array($variables) ? $variables : []);
 		} catch (\Throwable $e) {
 			$status = 'failed';
 			$error  = $e->getMessage();

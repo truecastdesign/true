@@ -1,4 +1,4 @@
-n<?php
+<?php
 namespace True;
 
 /**
@@ -69,8 +69,20 @@ class Authentication
 		$this->user = $userClass;
 		$this->loginAttempt = $loginAttemptClass;
 		
-		# fix for Chrome which will not set cookie if domain is localhost
-		$this->hostName = ($_SERVER['SERVER_NAME'] == 'localhost') ? false : '.'.$_SERVER['HTTP_HOST'];
+		# Use host-only cookies (avoid trusting HTTP_HOST or scoping across all subdomains)
+		$this->hostName = '';
+	}
+
+	private function setAuthCookie(string $name, string $value, int $expires): void
+	{
+		$isHttps = (!empty($_SERVER['HTTPS']) && $_SERVER['HTTPS'] !== 'off') || (($_SERVER['SERVER_PORT'] ?? null) == 443);
+		setcookie($name, $value, [
+			'expires' => $expires,
+			'path' => '/',
+			'secure' => $isHttps,
+			'httponly' => true,
+			'samesite' => 'Lax',
+		]);
 	}
 	
 	public function isUserloggedin()
@@ -79,21 +91,19 @@ class Authentication
 	    if($this->curUser AND $this->id_hash) //are both cookies present?
 		{
 	        /*
-	         Create a hash of the user name that was passed in from the cookie as well as the trusted hidden variable
-				If this hash matches the cookie hash, then all cookie vars must be correct and thus trustable
+	         Verify HMAC-SHA256 token with server-side expiration (format: "<exp>.<hmac>")
 	        */
-			$hash=md5($this->curUser.$this->hidden_hash_var);
-			if($hash == $this->id_hash)
-			{
-			    //hashes match - set a global var so we can call this function repeatedly without redoing the md5()'s
-			    $this->LOGGED_IN=true;
-			    return true;
-			} 
-			else //hash didn't match - must be a hack attempt?
-			{
-			    $this->LOGGED_IN=false;
-			    return false;
+			$parts = explode('.', (string) $this->id_hash, 2);
+			if (count($parts) === 2 && ctype_digit($parts[0]) && (int) $parts[0] >= time()) {
+				$expected = hash_hmac('sha256', $this->curUser . '|' . $parts[0], (string) $this->hidden_hash_var);
+				if (hash_equals($expected, $parts[1])) {
+					$this->LOGGED_IN = true;
+					return true;
+				}
 			}
+
+			$this->LOGGED_IN = false;
+			return false;
 	    } 
 		else 
 		{
@@ -126,69 +136,40 @@ class Authentication
 			$errTooManyAttempts = "Sorry, you have had ".$this->loginAttemptsAllowed." failed login attempts. 
 		<br />We temporarily forbid access in order to protect your private information.
 		<br />Please wait 5 minutes before logging in again.";
-			if(!$_COOKIE[$this->cookieCount]) setcookie($this->cookieCount,"2",(time()+8000),'/',$this->hostName);
-			if(!isset($_COOKIE[$this->cookieLockOut])) setcookie($this->cookieLockOut,"0",(time()+8000),'/',$this->hostName);
-			
-			# If they are at their login limit.
-			if($_COOKIE[$this->cookieCount] == $this->loginAttemptsAllowed)
-			{
-				# When they reach their max login times, add one more login time
-				# so this code will not run and the code below will.
-				trigger_error($errTooManyAttempts,512);
-				$this->failCount = $_COOKIE[$this->cookieCount]+1;
-				setcookie($this->cookieCount,$_COOKIE[$this->cookieCount]+1,(time()+8000),'/',$this->hostName);
-				setcookie($this->cookieLockOut,$this->get_microtime(),(time()+8000),'/',$this->hostName);
-				$this->loginAttempt->set(array("lockout_time"=>$this->get_microtime(),"count"=>$this->failCount));
-				$allowLogin = 0;
+
+			# Enforce brute-force lockout strictly server-side via $this->loginAttempt
+			$now = time();
+			$lockoutUntil = (int) ($this->loginAttempt->lockout_time ?? 0);
+			$attemptCount = (int) ($this->loginAttempt->count ?? 0);
+
+			if ($lockoutUntil > $now) {
+				trigger_error($errTooManyAttempts, 512);
 				return false;
 			}
-			
-			# If they are over their login limit.
-			if($_COOKIE[$this->cookieCount] > $this->loginAttemptsAllowed)
-			{
-			    # See if they have waited 5 min before trying again.
-				# LockoutTime is the time when they went over their limit
 
-				$difference = abs($this->get_microtime() - $_COOKIE[$this->cookieLockOut]);
-			    $diffSeconds = round($difference);
-			    if($diffSeconds > $this->loginTimeOut)
-				{
-					# they failed but have a new set of chances
-					setcookie($this->cookieLockOut,0,(time()+8000),'/',$this->hostName);
-					setcookie($this->cookieCount,0,(time()+8000),'/',$this->hostName);
-					$allowLogin = 1;
-				}	
-				else
-				{
-					if($_COOKIE[$this->cookieLockOut]==0)
-						setcookie($this->cookieCount,0,(time()+8000),'/',$this->hostName);
-					$this->loginAttempt->set(array("lockout_time"=>$this->get_microtime(), "count"=>$this->failCount));
-					trigger_error($errTooManyAttempts,512);
-					$allowLogin = 0;
-					return false;
-				}
+			if ($lockoutUntil > 0 && $lockoutUntil <= $now) {
+				$this->loginAttempt->set(['lockout_time' => 0, 'count' => 0]);
+				$attemptCount = 0;
 			}
-			
-			if($_COOKIE[$this->cookieCount] < $this->loginAttemptsAllowed) $allowLogin = 1;
-			
-			if($allowLogin) # Attempt login
+
+			if ($this->user->checkLogin($username, $password)) # Found correct Login
 			{
-				if($this->user->checkLogin($username, $password)) # Found correct Login
-				{
-					#$this->user->set(array("id"=>$this->user->getId(),"login_ip"=>$_SERVER['REMOTE_ADDR']));
-					$this->userSetTokens($this->user->getId());
-					$this->LOGGED_IN = true;
-					setcookie($this->cookieLockOut,0,(time()+8000),'/',$this->hostName);
-					setcookie($this->cookieCount,0,(time()+8000),'/',$this->hostName);
-					return true;
+				$this->userSetTokens($this->user->getId());
+				$this->LOGGED_IN = true;
+				$this->loginAttempt->set(['lockout_time' => 0, 'count' => 0]);
+				return true;
+			}
+			else
+			{
+				$this->failCount = $attemptCount + 1;
+				$nextLockout = ($this->failCount >= $this->loginAttemptsAllowed) ? ($now + $this->loginTimeOut) : 0;
+				$this->loginAttempt->set(['lockout_time' => $nextLockout, 'count' => $this->failCount]);
+				if ($nextLockout > 0) {
+					trigger_error($errTooManyAttempts, 512);
+				} else {
+					trigger_error("Account not found.", 512);
 				}
-				else
-				{
-					$this->failCount = $_COOKIE[$this->cookieCount]+1;
-					setcookie($this->cookieCount,$_COOKIE[$this->cookieCount]+1,(time()+8000),'/',$this->hostName);
-					trigger_error("Account not found.",512);
-					return false;
-				}
+				return false;
 			}
 		}
 	}
@@ -299,13 +280,14 @@ class Authentication
 			return false;
 		}
 		$this->curUser = $userId;
+		$expires = time() + (int) $this->loginTime;
 
-	    //create a hash of the two variables we know
-		$this->id_hash = md5($this->curUser.$this->hidden_hash_var);
+	    // Create an expiring HMAC-SHA256 token
+		$this->id_hash = $expires . '.' . hash_hmac('sha256', $this->curUser . '|' . $expires, (string) $this->hidden_hash_var);
 		
-	    //set cookies for one month - set to any amount or use 0 for a session cookie
-		setcookie($this->cookieUser,$this->curUser,(time()+$this->loginTime),'/',$this->hostName);
-		setcookie($this->cookieHash,$this->id_hash,(time()+$this->loginTime),'/',$this->hostName);
+	    // Set secure, HttpOnly cookies
+		$this->setAuthCookie($this->cookieUser, (string) $this->curUser, $expires);
+		$this->setAuthCookie($this->cookieHash, $this->id_hash, $expires);
 		return true;
 	}
 	

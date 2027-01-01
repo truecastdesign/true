@@ -79,41 +79,47 @@ class TaskQueue
 			}
 	
 			$taskData = json_decode($task['variables'], true);
-	
-			if (strpos($task['script'], '/') === 0)
-				$taskFile = $task['script'];
-			else
-				$taskFile = BP.'/app/tasks/'.$task['script'];
+			$script = (string) ($task['script'] ?? '');
+			$taskFile = '';
 
-			if (is_array($taskData))
-				extract($taskData);
+			if ($script !== '' && !str_contains($script, "\0") && !preg_match('#^[a-zA-Z][a-zA-Z0-9+\-.]*://#', $script)) {
+				if ($script[0] === '/') {
+					$allowedRoot = realpath(BP);
+					$resolved = realpath($script);
+				} else {
+					$allowedRoot = realpath(BP . '/app/tasks');
+					$resolved = realpath(BP . '/app/tasks/' . $script);
+				}
+				if ($allowedRoot !== false && $resolved !== false && is_file($resolved) && str_starts_with($resolved, $allowedRoot . DIRECTORY_SEPARATOR)) {
+					$taskFile = $resolved;
+				}
+			}
 
-			// $fileExists = file_exists($taskFile) ? "true" : "false";
-
-			// error_log(PHP_EOL."Task file: $taskFile $fileExists ".print_r($taskData, true), 3, BP.'/php-error.log');
-	
 			try {
-				if (file_exists($taskFile)) {
-					extract($this->objects); // Make all passed objects available in the scope of the included file
-
-					require_once $taskFile;
+				if ($taskFile !== '') {
+					$runTask = static function (string $__taskFile, array $__objects, array $__vars): void {
+						extract($__objects, EXTR_SKIP);
+						extract($__vars, EXTR_SKIP);
+						require_once $__taskFile;
+					};
+					$runTask($taskFile, $this->objects, is_array($taskData) ? $taskData : []);
 
 					try {
 						$stmt = $this->pdo->prepare("DELETE FROM tasks WHERE id = ?");
-    					$stmt->execute([$taskId]);
+						$stmt->execute([(int) $taskId]);
 					} catch (\PDOException $e) {
-							error_log("Failed to delete the task ID $taskId: " . $e->getMessage(), 3, BP.'/php-error.log');
+						error_log("Failed to delete the task ID $taskId: " . $e->getMessage(), 3, BP.'/php-error.log');
 					}
-				}
-				else {
-					error_log(PHP_EOL."Task script not found: " . $taskFile, 3, BP.'/php-error.log');
+				} else {
+					error_log(PHP_EOL."Task script not found or outside allowed directory: " . $script, 3, BP.'/php-error.log');
 
-					$this->pdo->exec("UPDATE tasks SET status = 'failed' WHERE id = $taskId");
+					$stmt = $this->pdo->prepare("UPDATE tasks SET status = 'failed' WHERE id = ?");
+					$stmt->execute([(int) $taskId]);
 				}
 	
 			} catch (\Exception $e) {
 				$stmt = $this->pdo->prepare("UPDATE tasks SET status = 'failed' WHERE id = ?");
-    			$stmt->execute([$taskId]);
+				$stmt->execute([(int) $taskId]);
 				
 				error_log(PHP_EOL.$e->getMessage(), 3, BP.'/php-error.log');
 			}

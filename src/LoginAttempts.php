@@ -22,6 +22,9 @@ class LoginAttempts
 	
 	public function __get($key)
 	{
+		if (!in_array($key, $this->fields, true)) {
+			throw new \InvalidArgumentException("Invalid login attempt field: $key");
+		}
 		return $this->DB->get("SELECT $key FROM admin_login_attempts WHERE ip=?", array($this->ip), 'value');
 	}
 	
@@ -53,7 +56,7 @@ class LoginAttempts
 		$this->DB->query('CREATE TABLE IF NOT EXISTS `admin_login_attempts` (
 		`id` int(11) NOT NULL auto_increment,
 		`lockout_time` varchar(50) default NULL,
-		`ip` varchar(30) default NULL,
+		`ip` varchar(45) default NULL,
 		`count` int(11) default NULL,
 		PRIMARY KEY  (`id`)
 		) ENGINE=MyISAM DEFAULT CHARSET=utf8');

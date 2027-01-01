@@ -81,8 +81,14 @@ class Validator
 
 			$selfRule = 'validate_' . $rule;
 
+			$allowedFunctions = [
+				'trim', 'ltrim', 'rtrim', 'strtolower', 'strtoupper',
+				'ucfirst', 'ucwords', 'strip_tags', 'intval', 'floatval',
+				'is_numeric', 'is_string', 'ctype_digit', 'ctype_alpha', 'ctype_alnum',
+			];
+
 			if (!method_exists($this, $selfRule)) { # check if the method exists for the rule
-					if (function_exists($rule))
+					if (in_array($rule, $allowedFunctions, true))
 						$result = $rule($currentValue);
 					else throw new \Exception("Invalid Rule: " . $rule . "!");
 			} else { # there is a local method that matches
@@ -233,14 +239,14 @@ class Validator
 	function validate_matches($str, $str2)
 	{
 		if (empty($str) or empty($str2)) return FALSE;            
-		return hash_equals($str, $str2) ? FALSE : TRUE;
+		return hash_equals((string) $str, (string) $str2);
 	}
 
 	# Match with given set of values
 	# Use: field=in[value one,value two]
 	function validate_in($str, $values)
 	{
-		return in_array($str, explode(',', $values)) ? true : false;
+		return in_array((string) $str, explode(',', (string) $values), true);
 	}
 	
 	# Match one field to another

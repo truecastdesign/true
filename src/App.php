@@ -45,6 +45,52 @@ class App
 	}
 
 	/**
+	 * Safely resolve a config file path, blocking stream wrappers and traversal outside app/config/.
+	 */
+	private function resolveConfigPath(string $file, bool $mustExist = true): string
+	{
+		$file = trim($file);
+		if ($file === '' || str_contains($file, "\0") || preg_match('#^[a-zA-Z][a-zA-Z0-9+\-.]*://#', $file)) {
+			throw new \InvalidArgumentException("Invalid config path.");
+		}
+
+		if ($file[0] === '/') {
+			if ($mustExist) {
+				$resolved = realpath($file);
+				if ($resolved === false || !is_file($resolved)) {
+					return '';
+				}
+				return $resolved;
+			}
+			$dir = realpath(dirname($file));
+			if ($dir === false) {
+				throw new \InvalidArgumentException("Invalid config directory.");
+			}
+			return $dir . DIRECTORY_SEPARATOR . basename($file);
+		}
+
+		$base = realpath(BP . '/app/config');
+		if ($base === false) {
+			throw new \Exception("Config directory not found.");
+		}
+
+		$candidate = $base . DIRECTORY_SEPARATOR . $file;
+		if ($mustExist) {
+			$resolved = realpath($candidate);
+			if ($resolved === false || !is_file($resolved) || !str_starts_with($resolved, $base . DIRECTORY_SEPARATOR)) {
+				return '';
+			}
+			return $resolved;
+		}
+
+		$dir = realpath(dirname($candidate));
+		if ($dir === false || ($dir !== $base && !str_starts_with($dir, $base . DIRECTORY_SEPARATOR))) {
+			throw new \InvalidArgumentException("Config path escapes config directory.");
+		}
+		return $dir . DIRECTORY_SEPARATOR . basename($candidate);
+	}
+
+	/**
 	 * Use this method to load into memory the config settings
 	 *
 	 * @param string $files - use the config path starting from web root with no starting slash
@@ -64,15 +110,10 @@ class App
 		}
 
 		foreach($filesList as $file) {
-			$file = trim($file);
-
-			// default to BP./app/config/ dir
-			if (substr($file, 0, 1 ) != "/") {
-				$file = BP.'/app/config/'.$file;
-			}
+			$file = $this->resolveConfigPath((string) $file, true);
 
 			// convert file into array
-			if (file_exists($file)) {
+			if ($file !== '' && file_exists($file)) {
 				$config = parse_ini_file($file, true, INI_SCANNER_TYPED);
 		
 				// if it has sections, remove the config_title array that gets created
@@ -112,9 +153,9 @@ class App
 	 */
 	public function getConfig(string $file, ?string $returnKey = null)
 	{
-		// default to BP./app/config/ dir
-		if (substr($file, 0, 1 ) != "/")
-			$file = BP.'/app/config/'.$file;
+		$file = $this->resolveConfigPath($file, true);
+		if ($file === '')
+			throw new \Exception("Config file not found.");
 	
 		$config = parse_ini_file($file, true, INI_SCANNER_TYPED);
 
@@ -202,26 +243,37 @@ class App
 		}
 		
 		$out = $this->writeConfigRec((array)$data);
-		
-		if (substr($filename, 0, 1 ) != "/")
-			$filename = BP.'/app/config/'.$filename;
+		$filename = $this->resolveConfigPath($filename, false);
 		
 		file_put_contents($filename, trim($out));
+	}
+
+	private function escapeIniString(string $str): string
+	{
+		$str = str_replace(["\r", "\n", "\0"], ' ', $str);
+		return str_replace(['\\', '"'], ['\\\\', '\\"'], $str);
+	}
+
+	private function sanitizeIniKey(string $key): string
+	{
+		return preg_replace('/[\r\n\0=\[\]]/', '', trim($key));
 	}
 
 	private function writeConfigRec(array $data, array $parent = array())
 	{
 		$out = '';
 		foreach ($data as $k => $v) {
-			
+			$safeKey = $this->sanitizeIniKey((string) $k);
+			if ($safeKey === '') continue;
+
 			if (is_array($v) && $this->isNumericArray($v)) {
             // Handle array elements like rateRequestType[] = "LIST"
             foreach ($v as $arrayValue) {
-               $out .= $k . '[] = "' . $arrayValue . '"' . PHP_EOL;
+               $out .= $safeKey . '[] = "' . $this->escapeIniString((string) $arrayValue) . '"' . PHP_EOL;
             }
        	} elseif (is_array($v)) {
             // Handle associative arrays (subsections)
-            $sec = array_merge((array)$parent, (array)$k);
+            $sec = array_merge((array)$parent, (array)$safeKey);
             $out .= (empty($out) ? '' : PHP_EOL) . '[' . join('.', $sec) . ']' . PHP_EOL;
             $out .= $this->writeConfigRec($v, $sec);
        	}
@@ -236,11 +288,11 @@ class App
 					elseif (is_numeric($v))
 						$value = $v;
 					elseif (is_string($v))
-						$value = '"'.$v.'"';
+						$value = '"'.$this->escapeIniString($v).'"';
 					else
 						$value = '';
 					
-					$out .= $k.' = '.$value.PHP_EOL;
+					$out .= $safeKey.' = '.$value.PHP_EOL;
 			}
 		}
 		return $out;
@@ -280,9 +332,9 @@ class App
 	{
 		// Determine if the input is a filename or section name
 		if (substr($sectionOrFile, -4) === '.ini') {
-			$file = $sectionOrFile;
-			if (substr($file, 0, 1) != "/")
-				$file = BP . '/app/config/' . $file;
+			$file = $this->resolveConfigPath((string) $sectionOrFile, true);
+			if ($file === '')
+				throw new \Exception("Config file not found.");
 		} else {
 			if (!isset($this->filesList[$sectionOrFile]))
 				throw new \Exception("Section '$sectionOrFile' not found in loaded config files.");
@@ -388,15 +440,16 @@ class App
 
 		switch ($errNo) {
 			case E_WARNING: // 2
-				if ($GLOBALS['debug']) $GLOBALS['pageErrors'].= !empty($GLOBALS['pageErrors']) ? $lb.$lb. $debugError : $debugError;
+				if (!empty($GLOBALS['debug'])) $GLOBALS['pageErrors'].= !empty($GLOBALS['pageErrors']) ? $lb.$lb. $debugError : $debugError;
 			break;
 
 			case E_NOTICE: // 8
-				if ($GLOBALS['debug']) $GLOBALS['pageErrors'].= !empty($GLOBALS['pageErrors']) ? $lb. $debugError : $debugError;
+				if (!empty($GLOBALS['debug'])) $GLOBALS['pageErrors'].= !empty($GLOBALS['pageErrors']) ? $lb. $debugError : $debugError;
 			break;
 
 			case E_USER_ERROR: // 256
-				$GLOBALS['errorUserError'].= !empty($GLOBALS['errorUserError']) ? $lb. $errStr.$debugError : $errStr.$debugError;
+				$msg = !empty($GLOBALS['debug']) ? $errStr.$debugError : $errStr;
+				$GLOBALS['errorUserError'].= !empty($GLOBALS['errorUserError']) ? $lb. $msg : $msg;
 			break;
 
 			case E_USER_WARNING: // 512
@@ -408,15 +461,15 @@ class App
 			break;
 
 			case E_USER_DEPRECATED: // 16384 - use this error level for errors you don't want the user to see bug for debugging only!
-				$GLOBALS['pageErrors'].= !empty($GLOBALS['pageErrors']) ? $lb.$lb. $debugError : $debugError;
+				if (!empty($GLOBALS['debug'])) $GLOBALS['pageErrors'].= !empty($GLOBALS['pageErrors']) ? $lb.$lb. $debugError : $debugError;
 			break;
 
 			case E_DEPRECATED: // 8192
-				$GLOBALS['pageErrors'].= !empty($GLOBALS['pageErrors']) ? $lb.$lb. $debugError : $debugError;
+				if (!empty($GLOBALS['debug'])) $GLOBALS['pageErrors'].= !empty($GLOBALS['pageErrors']) ? $lb.$lb. $debugError : $debugError;
 			break;
 
 			default:
-				if ($GLOBALS['debug']) $GLOBALS['pageErrors'].= !empty($GLOBALS['pageErrors']) ? $lb.$errNo.' '.$errStr.$debugError : $errStr.$debugError;
+				if (!empty($GLOBALS['debug'])) $GLOBALS['pageErrors'].= !empty($GLOBALS['pageErrors']) ? $lb.$errNo.' '.$errStr.$debugError : $errStr.$debugError;
 		}
 	}
 
@@ -440,10 +493,12 @@ class App
 			return;
 		}
 
-		$GLOBALS['errorUserError'] .= !empty($GLOBALS['errorUserError']) ? $lb.$e->getMessage() : $e->getMessage();
+		error_log($debugError);
+		$publicMsg = !empty($GLOBALS['debug']) ? $e->getMessage() : 'An unexpected error occurred.';
+		$GLOBALS['errorUserError'] .= !empty($GLOBALS['errorUserError']) ? $lb.$publicMsg : $publicMsg;
 
-		if ($GLOBALS['debug'])
-			echo !empty($GLOBALS['pageErrors']) ? $lb.$lb.$debugError : $debugError;
+		if (!empty($GLOBALS['debug']))
+			echo htmlspecialchars(!empty($GLOBALS['pageErrors']) ? $lb.$lb.$debugError : $debugError, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
 	}
 
 	/**
@@ -455,18 +510,24 @@ class App
 	  **/
 	public function displayErrors($params = [])
 	{
-		$id = $params['noticeBox'] ?? 'displayNoticeBox';
+		$id = preg_replace('/[^A-Za-z0-9_-]/', '', (string) ($params['noticeBox'] ?? 'displayNoticeBox'));
+		if ($id === '') $id = 'displayNoticeBox';
 
 		$errors = [
 			'userError'   => $GLOBALS['errorUserError']   ?? '',
 			'userWarning' => $GLOBALS['errorUserWarning']  ?? '',
 			'userNotice'  => $GLOBALS['errorUserNotice']   ?? '',
-			'pageErrors'  => $GLOBALS['pageErrors']        ?? '',
+			'pageErrors'  => !empty($GLOBALS['debug']) ? ($GLOBALS['pageErrors'] ?? '') : '',
 		];
+
+		$escapeMsg = static function (string $msg): string {
+			$escaped = htmlspecialchars($msg, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
+			return str_replace(['&lt;br&gt;', '&lt;br/&gt;', '&lt;br /&gt;'], '<br>', $escaped);
+		};
 
 		$list = [];
 		foreach (['userError','userWarning','userNotice','pageErrors'] as $k)
-			if (!empty($errors[$k])) $list[] = ['key'=>$k,'msg'=>$errors[$k]];
+			if (!empty($errors[$k])) $list[] = ['key'=>$k,'msg'=>$escapeMsg((string) $errors[$k])];
 
 		if (empty($list)) return;
 
@@ -479,7 +540,7 @@ class App
 			'pageErrors'  => ['bg'=>'#D90000','img'=>'/assets/trueadmin/images/messageError.png'],
 		];
 		$t  = $types[$p['key']] ?? $types['userWarning'];
-		$jid = json_encode($id);
+		$jid = json_encode($id, JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT);
 
 		echo "<style>#{$id}::backdrop{background:rgba(0,0,0,.4);}</style>";
 		echo "<dialog id=\"{$id}\" style=\"border:none;padding:0;border-radius:12px;width:min(480px,calc(100vw - 32px));overflow:hidden;box-shadow:0 20px 60px rgba(0,0,0,.3);\">";

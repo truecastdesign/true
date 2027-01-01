@@ -161,13 +161,13 @@ class Email
 	*/
 	public function __construct($server = 'domain.com', $port = 25, $protocol = 'tls', $authMethod = 'plain')
 	{
-		$this->port = $port;
-		$this->server = $server;
+		$this->port = (int) $port;
+		$this->server = $this->sanitizeHeaderValue((string) $server);
 		$this->setProtocol($protocol);
 		$this->connectionTimeout = 30;
 		$this->responseTimeout = 8;
-		$this->authMethod = $authMethod;
-		$this->hostname = gethostname();
+		$this->setAuthMethod($authMethod ?: 'plain');
+		$this->hostname = $this->sanitizeHeaderValue((string) gethostname());
 		$this->headers['MIME-Version'] = '1.0';
 	}
 
@@ -185,24 +185,32 @@ class Email
 	 */
 	public function setConfig(string $filename): self
 	{
-		if ($filename[0] === '/') {
-			$path = $filename;
-		} else {
-			$base = defined('BP') ? BP . '/app/config/' : __DIR__ . '/../../../app/config/';
-			$path = $base . $filename;
+		if ($filename === '' || str_contains($filename, "\0") || preg_match('#^[a-zA-Z][a-zA-Z0-9+\-.]*://#', $filename)) {
+			throw new \InvalidArgumentException("Invalid email config path.");
 		}
 
-		if (!file_exists($path))
-			throw new \Exception("Email config file not found: $path");
+		if ($filename[0] === '/') {
+			$path = realpath($filename);
+			if ($path === false || !is_file($path)) {
+				throw new \Exception("Email config file not found: $filename");
+			}
+		} else {
+			$base = defined('BP') ? BP . '/app/config/' : __DIR__ . '/../../../app/config/';
+			$realBase = realpath($base);
+			$path = realpath($base . $filename);
+			if ($realBase === false || $path === false || !is_file($path) || !str_starts_with($path, $realBase . DIRECTORY_SEPARATOR)) {
+				throw new \Exception("Email config file not found: $filename");
+			}
+		}
 
 		$c = parse_ini_file($path);
 		if ($c === false)
 			throw new \Exception("Could not parse email config file: $path");
 
-		if (!empty($c['server']))     $this->server     = $c['server'];
+		if (!empty($c['server']))     $this->server     = $this->sanitizeHeaderValue((string) $c['server']);
 		if (!empty($c['port']))       $this->port       = (int) $c['port'];
 		if (!empty($c['protocol']))   $this->setProtocol($c['protocol']);
-		if (!empty($c['authMethod'])) $this->authMethod = $c['authMethod'];
+		if (!empty($c['authMethod'])) $this->setAuthMethod($c['authMethod']);
 
 		if (!empty($c['username']) && !empty($c['password']))
 			$this->setLogin($c['username'], $c['password']);
@@ -222,7 +230,7 @@ class Email
 	*/
 	public function addTo($address, $name = null)
 	{
-		$this->to[] = array($address, $name);
+		$this->to[] = array($this->sanitizeAddress((string) $address), $this->sanitizeDisplayName($name));
 
 		return $this;
 	}
@@ -237,7 +245,7 @@ class Email
 	public function setTo($address, $name = null)
 	{
 		$this->to = [];
-		$this->to[] = array($address, $name);
+		$this->to[] = array($this->sanitizeAddress((string) $address), $this->sanitizeDisplayName($name));
 
 		return $this;
 	}
@@ -251,7 +259,7 @@ class Email
 	*/
 	public function addCc($address, $name = null)
 	{
-		$this->cc[] = array($address, $name);
+		$this->cc[] = array($this->sanitizeAddress((string) $address), $this->sanitizeDisplayName($name));
 
 		return $this;
 	}
@@ -265,7 +273,7 @@ class Email
 	*/
 	public function addBcc($address, $name = null)
 	{
-		$this->bcc[] = array($address, $name);
+		$this->bcc[] = array($this->sanitizeAddress((string) $address), $this->sanitizeDisplayName($name));
 
 		return $this;
 	}
@@ -279,7 +287,7 @@ class Email
 	*/
 	public function setReplyTo($address, $name = null)
 	{
-		$this->replyTo = array($address, $name);
+		$this->replyTo = array($this->sanitizeAddress((string) $address), $this->sanitizeDisplayName($name));
 
 		return $this;
 	}
@@ -292,7 +300,12 @@ class Email
 	*/
 	public function addAttachment($attachment)
 	{
-		if (file_exists($attachment)) {
+		$attachment = (string) $attachment;
+		if ($attachment === '' || str_contains($attachment, "\0") || preg_match('#^[a-zA-Z][a-zA-Z0-9+\-.]*://#', $attachment)) {
+			throw new \InvalidArgumentException("Invalid attachment path.");
+		}
+
+		if (is_file($attachment) && is_readable($attachment)) {
 			$this->attachments[] = $attachment;
 		}
 
@@ -301,7 +314,9 @@ class Email
 
 	public function addHeader($name, $value)
 	{
-		$this->headers[$name] = $value;
+		$cleanName = $this->sanitizeHeaderName((string) $name);
+		$cleanValue = $this->sanitizeHeaderValue((string) $value);
+		$this->headers[$cleanName] = $cleanValue;
 
 		return $this;
 	}
@@ -312,63 +327,80 @@ class Email
 	 * @param string $privateKey full path to key file
 	 * @param string $domainName
 	 * @param string $selector
-	 * @param string $hashMethod available rsa-sha1 or rsa-sha256 (default)
-	 * @return void
+	 * @param string $hashMethod rsa-sha256
+	 * @return Email
 	 */
 	public function addDKIM(string $privateKey, string $domainName, string $selector = 'default', string $hashMethod = 'rsa-sha256')
 	{
-		$this->insertDKIM = true;
-		if (!file_exists(($privateKey))) {
-			
+		if ($privateKey === '' || str_contains($privateKey, "\0") || preg_match('#^[a-zA-Z][a-zA-Z0-9+\-.]*://#', $privateKey)) {
+			throw new \InvalidArgumentException("Invalid DKIM private key path.");
 		}
+		if (!is_file($privateKey) || !is_readable($privateKey)) {
+			throw new \Exception("DKIM private key file not found or not readable: $privateKey");
+		}
+		if ($hashMethod !== 'rsa-sha256') {
+			throw new \InvalidArgumentException("Only rsa-sha256 is supported for DKIM signing.");
+		}
+
+		$this->insertDKIM = true;
 		$this->privateKey = file_get_contents($privateKey);
-		$this->domainName = $domainName;
-		$this->selector = $selector;
+		$this->domainName = $this->sanitizeHeaderValue($domainName);
+		$this->selector = $this->sanitizeHeaderValue($selector);
 		$this->hashMethod = $hashMethod;
 
 		return $this;
 	}
 
-	private function generateDKIM()
+	private function generateDKIM(string $body = '')
 	{
-		if (is_null($this->hashMethod)) 
-			$this->hashMethod = defined('OPENSSL_ALGO_SHA256')? 'rsa-sha256':'rsa-sha1';
+		if (is_null($this->hashMethod)) {
+			$this->hashMethod = 'rsa-sha256';
+		}
 
-		if (!in_array($this->hashMethod, ['rsa-sha256','rsa-sha1']))
-			throw new \Exception("The DKIM hashing algorithm must be rsa-sha1 or rsa-sha256. ".$this->hashMethod." provided.");
+		if ($this->hashMethod !== 'rsa-sha256') {
+			throw new \Exception("Only rsa-sha256 is supported for DKIM signing. " . $this->hashMethod . " provided.");
+		}
 
 		$pkeyId = openssl_get_privatekey($this->privateKey, '');
 
 		if (!$pkeyId)
 			throw new \Exception('Unable to load DKIM Private Key ['.openssl_error_string().']');
 
-		$headers = '';
-		foreach ($this->headers as $k=>$v) {
-			$headers .= strtolower(trim($k)).': '.$v;
+		// Relaxed body canonicalization (RFC 6376 Section 3.4.4)
+		$canonBody = str_replace(["\r\n", "\r"], "\n", $body);
+		$canonBody = preg_replace('/[ \t]+/', ' ', $canonBody);
+		$canonBody = preg_replace('/[ \t]+\n/', "\n", $canonBody);
+		$canonBody = rtrim($canonBody, "\n") . "\n";
+		$canonBody = str_replace("\n", self::CRLF, $canonBody);
+		$bodyHash = base64_encode(hash('sha256', $canonBody, true));
+
+		// Relaxed header canonicalization (RFC 6376 Section 3.4.2)
+		$signedHeaderNames = [];
+		$canonHeaders = '';
+		foreach ($this->headers as $k => $v) {
+			$lowerKey = strtolower(trim($k));
+			if ($lowerKey === 'dkim-signature' || $lowerKey === 'return-path') {
+				continue;
+			}
+			$signedHeaderNames[] = $lowerKey;
+			$canonVal = trim(preg_replace('/[ \t]+/', ' ', str_replace(["\r", "\n"], '', $v)));
+			$canonHeaders .= $lowerKey . ':' . $canonVal . self::CRLF;
 		}
 
-		if (!openssl_sign($headers, $signature, $pkeyId, $this->hashMethod))
-         throw new \Exception('Unable to sign DKIM Hash ['.openssl_error_string().']');
-		
-		$bodyHash = base64_encode($signature);
-		
-		$params = [
-			'v'=>'1', 
-			'a'=>$this->hashMethod,
-			'c'=>'relaxed/relaxed',
-			'd'=>$this->domainName,
-			'h'=>'mime-version:content-type:content-transfer-encoding:subject:from:to:'.implode(':', array_keys($this->headers)),
-			's'=>$this->selector,
-			'bh'=>$bodyHash,
-			'i'=>"@".$this->domainName
-		];
+		$dkimHeaderValue = 'v=1; a=rsa-sha256; c=relaxed/relaxed; '
+			. 'd=' . $this->domainName . '; '
+			. 's=' . $this->selector . '; '
+			. 'h=' . implode(':', $signedHeaderNames) . '; '
+			. 'bh=' . $bodyHash . '; '
+			. 'b=';
 
-		$string = '';
-		foreach ($params as $k => $v)
-			$string .= $k.'='.$v.'; ';
-      $string = trim($string);
+		$toSign = $canonHeaders . 'dkim-signature:' . trim(preg_replace('/[ \t]+/', ' ', $dkimHeaderValue));
 
-		$this->addHeader('DKIM-Signature', $string);
+		if (!openssl_sign($toSign, $signature, $pkeyId, OPENSSL_ALGO_SHA256)) {
+			throw new \Exception('Unable to sign DKIM Hash ['.openssl_error_string().']');
+		}
+
+		$this->addHeader('DKIM-Signature', $dkimHeaderValue . base64_encode($signature));
 	}
 
 	/**
@@ -394,6 +426,10 @@ class Email
 	*/
 	public function setCharset($charset)
 	{
+		$charset = trim((string) $charset);
+		if (!preg_match('/^[A-Za-z0-9_\-.]+$/', $charset)) {
+			throw new \InvalidArgumentException("Invalid charset: $charset");
+		}
 		$this->charset = $charset;
 
 		return $this;
@@ -406,25 +442,23 @@ class Email
 	* @param string $protocol 'tls'
 	* @return Email
 	*/
-	public function setProtocol(string $protocol)
+	public function setProtocol(?string $protocol)
 	{
-		if ($protocol == 'tls') {
+		$protocol = strtolower(trim((string) $protocol));
+		$this->isTLS = false;
+		$this->isSSL = false;
+
+		if ($protocol === 'tls') {
 			$this->isTLS = true;
-		} elseif ($protocol == 'ssl') {
+		} elseif ($protocol === 'ssl') {
 			$this->isSSL = true;
 		}
 
-		$this->protocol = $protocol;
+		$this->protocol = $protocol !== '' ? $protocol : null;
 
 		return $this;
 	}
 
-	/**
-	 * set the Auth Method
-	 *
-	 * @param string $method # lowercase version: plain, login, cram-md5, digest-md5
-	 * @return Email
-	 */
 	/**
 	 * Enable or disable TLS certificate verification for the SMTP connection.
 	 * @param bool $verify
@@ -436,8 +470,21 @@ class Email
 		return $this;
 	}
 
-	public function setAuthMethod(string $method)
+	/**
+	 * Set the Auth Method
+	 *
+	 * @param string $method # lowercase version: plain, login, cram-md5, digest-md5
+	 * @return Email
+	 */
+	public function setAuthMethod(?string $method)
 	{
+		$method = strtolower(trim((string) $method));
+		if ($method === '') {
+			$method = 'plain';
+		}
+		if (!preg_match('/^[a-z0-9\-]+$/', $method)) {
+			throw new \InvalidArgumentException("Invalid auth method: $method");
+		}
 		$this->authMethod = $method;
 
 		return $this;
@@ -452,7 +499,7 @@ class Email
 	*/
 	public function setFrom($address, $name = null)
 	{
-		$this->from = array($address, $name);
+		$this->from = array($this->sanitizeAddress((string) $address), $this->sanitizeDisplayName($name));
 
 		return $this;
 	}
@@ -465,7 +512,7 @@ class Email
 	*/
 	public function setSubject($subject)
 	{
-		$this->subject = $subject;
+		$this->subject = $this->sanitizeHeaderValue((string) $subject);
 
 		return $this;
 	}
@@ -596,7 +643,11 @@ class Email
 		if ($this->isTLS) {
 			$this->logs['STARTTLS'] = $this->sendCommand('STARTTLS');
 			if (substr($this->logs['STARTTLS'], 0, 3) == "220") {
-				$crypto = @stream_socket_enable_crypto($this->socket, true, STREAM_CRYPTO_METHOD_TLSv1_2_CLIENT | STREAM_CRYPTO_METHOD_TLSv1_1_CLIENT | STREAM_CRYPTO_METHOD_TLSv1_0_CLIENT);
+				$cryptoMethod = STREAM_CRYPTO_METHOD_TLSv1_2_CLIENT;
+				if (defined('STREAM_CRYPTO_METHOD_TLSv1_3_CLIENT')) {
+					$cryptoMethod |= STREAM_CRYPTO_METHOD_TLSv1_3_CLIENT;
+				}
+				$crypto = @stream_socket_enable_crypto($this->socket, true, $cryptoMethod);
 				if ($crypto !== true) {
 					$err = error_get_last();
 					$this->logs['STARTTLS_ERRORS'] = 'TLS handshake failed' . (!empty($err['message']) ? ': ' . $err['message'] : '') . ' (use setVerifyPeer(false) if the certificate name does not match the host).';
@@ -605,35 +656,59 @@ class Email
 				}
 				$this->logs['HELLO'][2] = $this->sendCommand('EHLO ' . $this->hostname);
 			} else {
-				$this->logs['STARTTLS_ERRORS'] = "Server did not respond with 220 successful. Try ssl method.";
-			}			
-		}		
+				$this->logs['STARTTLS_ERRORS'] = "Server did not respond with 220 successful. Aborting to prevent plaintext downgrade.";
+				$this->logs['QUIT'] = $this->sendCommand('QUIT');
+				fclose($this->socket);
+				return false;
+			}
+		}
 
 		$method = strtolower((string) $this->authMethod);
 		$this->logs['AUTH'] = 'AUTH '.strtoupper($method).': '.$this->sendCommand('AUTH '.strtoupper($method));
 
 		if ($method === 'plain') {
 			// RFC 4616: a single base64("\0username\0password") line follows the 334.
-			$this->logs['CREDENTIALS'] = $this->sendCommand(base64_encode("\0".$this->username."\0".$this->password));
+			$authResp = $this->sendCommand(base64_encode("\0".$this->username."\0".$this->password));
+			$this->logs['CREDENTIALS'] = $authResp;
 		} else {
 			// LOGIN (and lib's existing default): two-step username then password.
 			$this->logs['USERNAME'] = $this->sendCommand(base64_encode($this->username));
-			$this->logs['PASSWORD'] = $this->sendCommand(base64_encode($this->password));
+			$authResp = $this->sendCommand(base64_encode($this->password));
+			$this->logs['PASSWORD'] = $authResp;
 		}
-		
-		$this->logs['MAIL_FROM'] = $this->sendCommand('MAIL FROM: <' . $this->from[0] . '>');
 
-		$recipients = array_merge($this->to, $this->cc, $this->bcc); 
+		if (substr($authResp, 0, 3) !== '235') {
+			$this->logs['QUIT'] = $this->sendCommand('QUIT');
+			fclose($this->socket);
+			return false;
+		}
+
+		$this->logs['MAIL_FROM'] = $this->sendCommand('MAIL FROM: <' . $this->from[0] . '>');
+		if (substr($this->logs['MAIL_FROM'], 0, 3) !== '250') {
+			$this->logs['QUIT'] = $this->sendCommand('QUIT');
+			fclose($this->socket);
+			return false;
+		}
+
+		$recipients = array_merge($this->to, $this->cc, $this->bcc);
 		foreach ($recipients as $address) {
-			$this->logs['RECIPIENTS'][] = $this->sendCommand('RCPT TO: <' . $address[0] . '>');
+			$rcptResp = $this->sendCommand('RCPT TO: <' . $address[0] . '>');
+			$this->logs['RECIPIENTS'][] = $rcptResp;
+			$rcptCode = substr($rcptResp, 0, 3);
+			if ($rcptCode !== '250' && $rcptCode !== '251') {
+				$this->logs['QUIT'] = $this->sendCommand('QUIT');
+				fclose($this->socket);
+				return false;
+			}
 		}
 
 		$this->headers['Date'] = date('r');
 		// RFC 2047-encode non-ASCII subjects — a raw UTF-8 subject header is
 		// mis-rendered by clients ("—" becomes "â") and is a spam signal.
-		$this->headers['Subject'] = preg_match('/[^\x20-\x7E]/', $this->subject)
-			? '=?UTF-8?B?' . base64_encode($this->subject) . '?='
-			: $this->subject;
+		$cleanSubject = $this->sanitizeHeaderValue($this->subject);
+		$this->headers['Subject'] = preg_match('/[^\x20-\x7E]/', $cleanSubject)
+			? '=?UTF-8?B?' . base64_encode($cleanSubject) . '?='
+			: $cleanSubject;
 		$this->headers['From'] = $this->formatAddress($this->from);
 		$this->headers['Return-Path'] = $this->formatAddress($this->from);
 		$this->headers['To'] = $this->formatAddressList($this->to);
@@ -646,11 +721,9 @@ class Email
 			$this->headers['Cc'] = $this->formatAddressList($this->cc);
 		}
 
-		if (count($this->bcc) > 0) {
-			$this->headers['Bcc'] = $this->formatAddressList($this->bcc);
-		}
-		
-		$this->headers['Message-ID'] = '<'.time().'-'.md5($this->from[0].$this->to[0][0]).'@'.$this->getServer().'>';
+		// Bcc recipients are delivered via RCPT TO above and intentionally omitted from message headers.
+
+		$this->headers['Message-ID'] = '<'.time().'-'.md5($this->from[0].$this->to[0][0]).'@'.$this->server.'>';
 		$this->headers['Accept-Language'] = "en-US";
 		$this->headers['Content-Language'] = "en-US";
 
@@ -672,11 +745,13 @@ class Email
 		}
 
 		if (is_array($this->messageValuesVariables)) {
-			foreach ($this->messageValuesVariables as $key=>$value) {
-				if ($key == 'message')
-					$this->htmlMessage .= \True\Functions::txt2html($value);
-				else
-					$this->htmlMessage .= "<p>$value</p>";
+			foreach ($this->messageValuesVariables as $key => $value) {
+				if ($key == 'message') {
+					$this->htmlMessage .= \True\Functions::txt2html(strip_tags((string) $value));
+				} else {
+					$escaped = htmlspecialchars((string) $value, ENT_QUOTES, 'UTF-8');
+					$this->htmlMessage .= "<p>{$escaped}</p>";
+				}
 			}
 		}
 
@@ -685,8 +760,8 @@ class Email
 				$searchStrings = array_keys($this->messageReplaceVariables);
 				$replaceStrings = array_values($this->messageReplaceVariables);
 				$this->htmlMessage = str_replace($searchStrings, $replaceStrings, $this->htmlMessage);
-			}							
-			
+			}
+
 			$message .= '--alt-' . $boundary . self::CRLF;
 			$message .= 'Content-Type: text/html; charset=' . $this->charset . self::CRLF;
 			$message .= 'Content-Transfer-Encoding: base64' . self::CRLF . self::CRLF;
@@ -697,11 +772,13 @@ class Email
 
 		if (!empty($this->attachments)) {
 			foreach ($this->attachments as $attachment) {
-				$filename = pathinfo($attachment, PATHINFO_BASENAME);
+				$filename = addcslashes($this->sanitizeHeaderValue(pathinfo($attachment, PATHINFO_BASENAME)), '\\"');
 				$contents = file_get_contents($attachment);
 				$type = mime_content_type($attachment);
-				if (!$type)
+				if (!$type) {
 					$type = 'application/octet-stream';
+				}
+				$type = $this->sanitizeHeaderValue($type);
 
 				$message .= '--mixed-' . $boundary . self::CRLF;
 				$message .= 'Content-Type: ' . $type . '; name="' . $filename . '"' . self::CRLF;
@@ -713,25 +790,29 @@ class Email
 			$message .= '--mixed-' . $boundary . '--';
 		}
 
-		$headers = '';
-		foreach ($this->headers as $k => $v) {
-			$headers .= $k . ': ' . $v . self::CRLF;
+		if ($this->insertDKIM) {
+			$this->generateDKIM($message);
 		}
 
-		$this->logs['HEADERS'] = $headers;
+		$headers = '';
+		foreach ($this->headers as $k => $v) {
+			$headers .= $this->sanitizeHeaderName((string) $k) . ': ' . $this->sanitizeHeaderValue((string) $v) . self::CRLF;
+		}
 
-		if ($this->insertDKIM)
-			$this->generateDKIM();
-
-		$this->logs['MESSAGE'] = $message;
-		$this->logs['HEADERS'] = $headers;
 		$this->logs['DATA'][1] = $this->sendCommand('DATA');
-		$this->logs['DATA'][2] = $this->sendCommand($headers . self::CRLF . $message . self::CRLF . '.');
+		if (substr($this->logs['DATA'][1], 0, 3) !== '354') {
+			$this->logs['QUIT'] = $this->sendCommand('QUIT');
+			fclose($this->socket);
+			return false;
+		}
+
+		// RFC 5321 Section 4.5.2 dot-stuffing to prevent premature DATA termination / SMTP smuggling.
+		$dataPayload = preg_replace('/^\./m', '..', $headers . self::CRLF . $message);
+		$this->logs['DATA'][2] = $this->sendCommand($dataPayload . self::CRLF . '.');
 		$this->logs['QUIT'] = $this->sendCommand('QUIT');
 		fclose($this->socket);
-		
-		return (substr($this->logs['DATA'][2], 0, 3) == '250'? true:false);
-		//return substr($this->logs['DATA'][2], 0, 3) == self::OK;
+
+		return substr($this->logs['DATA'][2], 0, 3) === '250';
 	}
 
 	/**
@@ -783,6 +864,62 @@ class Email
 	}
 
 	/**
+	 * Validate and sanitize an email address to prevent SMTP command / header injection.
+	 *
+	 * @param string $address
+	 * @return string
+	 */
+	protected function sanitizeAddress(string $address): string
+	{
+		$address = trim($address);
+		if ($address === '' || preg_match('/[\r\n\0<>]/', $address) || !filter_var($address, FILTER_VALIDATE_EMAIL)) {
+			throw new \InvalidArgumentException("Invalid email address: $address");
+		}
+		return $address;
+	}
+
+	/**
+	 * Sanitize an optional display name for email headers.
+	 *
+	 * @param string|null $name
+	 * @return string|null
+	 */
+	protected function sanitizeDisplayName(?string $name): ?string
+	{
+		if ($name === null) {
+			return null;
+		}
+		$clean = trim($this->sanitizeHeaderValue($name));
+		return $clean === '' ? null : $clean;
+	}
+
+	/**
+	 * Strip CR, LF, and NUL bytes from header values.
+	 *
+	 * @param string $value
+	 * @return string
+	 */
+	protected function sanitizeHeaderValue(string $value): string
+	{
+		return str_replace(["\r", "\n", "\0"], '', $value);
+	}
+
+	/**
+	 * Validate and sanitize an RFC 5322 header field name.
+	 *
+	 * @param string $name
+	 * @return string
+	 */
+	protected function sanitizeHeaderName(string $name): string
+	{
+		$clean = preg_replace('/[^A-Za-z0-9\-]/', '', trim($name));
+		if ($clean === '') {
+			throw new \InvalidArgumentException("Invalid header name.");
+		}
+		return $clean;
+	}
+
+	/**
 	 * Format email address (with name)
 	*
 	* @param array $address
@@ -790,7 +927,17 @@ class Email
 	*/
 	protected function formatAddress($address)
 	{
-		return (empty($address[1]) ? $address[0]:'"'.$address[1].'" <'.$address[0].'>');
+		if (empty($address[1])) {
+			return $address[0];
+		}
+
+		$name = $this->sanitizeHeaderValue((string) $address[1]);
+		if (preg_match('/[^\x20-\x7E]/', $name)) {
+			$encoded = '=?UTF-8?B?' . base64_encode($name) . '?=';
+			return $encoded . ' <' . $address[0] . '>';
+		}
+
+		return '"' . addcslashes($name, '\\"') . '" <' . $address[0] . '>';
 	}
 
 	/**

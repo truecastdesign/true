@@ -86,7 +86,24 @@ class GoogleAuthenticator
 	}
 
 	/**
-	 * Get QR Code URL for image, from google charts.
+	 * Build the otpauth:// URI for local QR code rendering (recommended over sending secrets to third-party QR APIs).
+	 *
+	 * @param string      $name
+	 * @param string      $secret
+	 * @param string|null $title
+	 * @return string
+	 */
+	public function getOtpAuthUri($name, $secret, $title = null)
+	{
+		$uri = 'otpauth://totp/' . rawurlencode((string) $name) . '?secret=' . rawurlencode((string) $secret);
+		if (isset($title)) {
+			$uri .= '&issuer=' . rawurlencode((string) $title);
+		}
+		return $uri;
+	}
+
+	/**
+	 * @deprecated Avoid sending TOTP secrets to third-party QR APIs. Use getOtpAuthUri() and render QR codes locally.
 	 *
 	 * @param string $name
 	 * @param string $secret
@@ -101,11 +118,7 @@ class GoogleAuthenticator
 		$height = !empty($params['height']) && (int) $params['height'] > 0 ? (int) $params['height'] : 200;
 		$level = !empty($params['level']) && array_search($params['level'], array('L', 'M', 'Q', 'H')) !== false ? $params['level'] : 'M';
 
-		$urlencoded = urlencode('otpauth://totp/'.$name.'?secret='.$secret.'');
-
-		if (isset($title))
-			$urlencoded .= urlencode('&issuer='.urlencode($title));
-
+		$urlencoded = urlencode($this->getOtpAuthUri($name, $secret, $title));
 
 		return "https://api.qrserver.com/v1/create-qr-code/?data=$urlencoded&size={$width}x{$height}&ecc=$level";
 	}

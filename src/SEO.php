@@ -67,7 +67,7 @@ class SEO
 	private function addHTML($schema)
 	{
 		$html = '<script type="application/ld+json">'."\n";
-		$html .= json_encode($schema, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_PRESERVE_ZERO_FRACTION);
+		$html .= json_encode($schema, JSON_PRETTY_PRINT | JSON_UNESCAPED_UNICODE | JSON_PRESERVE_ZERO_FRACTION | JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT);
 		$html .= "\n".'</script>'."\n";
 
 		return $html;
@@ -242,7 +242,7 @@ class SEO
 		];
 		
 		$html = '<script type="application/ld+json">'."\n";
-		$html .= json_encode($data, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
+		$html .= json_encode($data, JSON_PRETTY_PRINT | JSON_UNESCAPED_UNICODE | JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT);
 		$html .= "\n".'</script>'."\n";
 
 		return $html;

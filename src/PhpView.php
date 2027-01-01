@@ -466,10 +466,13 @@ class PhpView
 
 		$parts = [];
 		foreach ($this->breadcrumbs as $crumb) {
-			if ($crumb['url'] !== '')
-				$parts[] = '<a href="'.$crumb['url'].'">'.$crumb['name'].'</a>';
-			else
-				$parts[] = $crumb['name'];
+			$safeName = htmlspecialchars((string) $crumb['name'], ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
+			if ($crumb['url'] !== '') {
+				$safeUrl = htmlspecialchars((string) $crumb['url'], ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
+				$parts[] = '<a href="'.$safeUrl.'">'.$safeName.'</a>';
+			} else {
+				$parts[] = $safeName;
+			}
 		}
 
 		$delim = ' '.$this->breadcrumbsDelimiter.' ';
@@ -510,7 +513,7 @@ class PhpView
 			'itemListElement' => $items
 		];
 
-		$this->addJsonLdBlock(json_encode($data, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE));
+		$this->addJsonLdBlock(json_encode($data, JSON_PRETTY_PRINT | JSON_UNESCAPED_UNICODE | JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT));
 	}
 
 	public function hasHeadMeta($attr, $key) { return isset($this->headMeta[strtolower($attr).'|'.$key]); }
@@ -712,9 +715,17 @@ class PhpView
 		header("Feature-Policy: vibrate 'self'; microphone 'self'; camera 'self'; notifications 'self'; gyroscope 'self'");
 		header_remove("X-Powered-By");
 
-		if (isset($this->vars['base_path']) and !$fullPath) $taView = $this->vars['base_path'].$taView;
+		if (isset($this->vars['base_path']) and !$fullPath) {
+			$realBase = realpath($this->vars['base_path']);
+			$realView = realpath($this->vars['base_path'].$taView);
+			if ($realBase !== false && $realView !== false && is_file($realView) && str_starts_with($realView, $realBase . DIRECTORY_SEPARATOR)) {
+				$taView = $realView;
+			} else {
+				$taView = '';
+			}
+		}
 
-		if (file_exists($taView) === false) {
+		if ($taView === '' || file_exists($taView) === false) {
 			header("HTTP/2 404 Not Found");
 			$this->metaData['_metaTitle'] = "File Not Found";
 			$taView = $this->vars['base_path'].$this->vars['404'];
@@ -725,13 +736,20 @@ class PhpView
 		// content appends to it, and buildHeadOutput() emits the lot.
 		if (!isset($this->vars['headHtml'])) $this->vars['headHtml'] = '';
 
-		ob_start();
+		// Read raw template source before execution so {partial:...} tags can only
+		// come from the template itself and never from rendered user data.
+		$rawTemplateSource = @file_get_contents($taView) ?: '';
+
+		$renderIncludedFile = function (string $__viewFile, array $__vars): string {
 			global $App;
-			extract($this->vars['variables']);
-			extract($variables);
-			extract($this->metaData);
-			include $taView;
-		$fileContents = ob_get_clean();
+			extract($__vars, EXTR_SKIP);
+			ob_start();
+			include $__viewFile;
+			return (string) ob_get_clean();
+		};
+
+		$mergedVars = array_merge($this->vars['variables'], $variables, $this->metaData);
+		$fileContents = $renderIncludedFile($taView, $mergedVars);
 
 		# find the break point for the meta data
 		$fileParts = explode("{endmeta}", $fileContents, 2);
@@ -832,25 +850,32 @@ class PhpView
 			$this->render($this->vars['base_path'].$this->vars['404'], $variables);
 		}
 
-		# insert template into page if needed
+		# insert template into page if needed (only partials declared in the raw template source)
 		if (is_array($renderConfig) and !isset($renderConfig['noPartials'])) {
-			preg_match_all("/\{partial:(.*)}/", $fileContents, $outputArray);
+			preg_match_all("/\{partial:([^\r\n}]+)}/", $rawTemplateSource, $outputArray);
 
 			if (is_array($outputArray[1])) {
-				foreach ($outputArray[1] as $partial)
-				{
-					ob_start();
-						extract($this->vars['variables']);
-						extract($variables);
-						extract($this->metaData);
-						if (isset($partial[0]) && $partial[0] === '/') {
-							if (!include(BP.$partial))
-								throw new \Exception("Included partial not found: ".BP.$partial);
-						} else {
-							if (!include(BP.'/app/views/_partials/'.$partial))
-								throw new \Exception("Included partial not found: ".BP.'/app/views/_partials/'.$partial);
-						}
-					$replaceTags[] = ob_get_clean();
+				$partialsBase = realpath(BP.'/app/views/_partials');
+				$viewsBase = realpath(BP.'/app/views');
+
+				foreach ($outputArray[1] as $partial) {
+					if (str_contains($partial, "\0") || preg_match('#^[a-zA-Z][a-zA-Z0-9+\-.]*://#', $partial)) {
+						throw new \Exception("Invalid partial path.");
+					}
+
+					if (isset($partial[0]) && $partial[0] === '/') {
+						$resolvedPartial = realpath(BP.$partial);
+						$allowedRoot = $viewsBase;
+					} else {
+						$resolvedPartial = realpath(BP.'/app/views/_partials/'.$partial);
+						$allowedRoot = $partialsBase;
+					}
+
+					if ($allowedRoot === false || $resolvedPartial === false || !is_file($resolvedPartial) || !str_starts_with($resolvedPartial, $allowedRoot . DIRECTORY_SEPARATOR)) {
+						throw new \Exception("Included partial not found: ".$partial);
+					}
+
+					$replaceTags[] = $renderIncludedFile($resolvedPartial, $mergedVars);
 					$searchTags[] = "{partial:".$partial."}";
 				}
 			}
@@ -910,9 +935,9 @@ class PhpView
 
 		$this->vars['html'] = $stylesHTML->html;
 
-		extract($this->metaData);
-		extract($this->vars['variables']);
-		extract($variables);
+		extract($this->metaData, EXTR_SKIP);
+		extract($this->vars['variables'], EXTR_SKIP);
+		extract($variables, EXTR_SKIP);
 		global $App;
 
 		if (!empty($stylesHTML->styles))
@@ -1200,18 +1225,20 @@ class PhpView
 
 		$pagesList = explode('/',ltrim($path, "/"));
 
+		$viewsRoot = realpath(BP."/app/views");
 		$c = count($pagesList);
 		for ($i=0; $i < $c; $i++) {
 			unset($linkText);
 
 			$page = array_shift($pagesList);
+			if ($page === '' || $page === '.' || $page === '..') continue;
 			
 			$linkURL .= "/$page";
 			
-			$fullFilePath = BP."/app/views$linkURL.phtml";
+			$fullFilePath = realpath(BP."/app/views$linkURL.phtml");
 			
 			# find the break point for the meta data
-			if (file_exists($fullFilePath)) {
+			if ($viewsRoot !== false && $fullFilePath !== false && is_file($fullFilePath) && str_starts_with($fullFilePath, $viewsRoot . DIRECTORY_SEPARATOR)) {
 				$fileParts = explode("{endmeta}", file_get_contents($fullFilePath), 2);
 				
 				if (isset($fileParts[0]))  # does the template have meta data
@@ -1226,10 +1253,13 @@ class PhpView
 			if (!isset($linkText))
 				$linkText = self::ucwordss(str_replace('-',' ',$page), ["is", "to", "the", "for"]);				
 
+			$safeLinkText = htmlspecialchars((string) $linkText, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
+			$safeLinkUrl = htmlspecialchars($linkURL, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
+
 			if ($i+1 == $c) # last one
-				$str .= ' '.$sep.' '.$linkText;
+				$str .= ' '.$sep.' '.$safeLinkText;
 			else
-				$str .= ' '.$sep.' <a href="'.$linkURL.'">'.$linkText.'</a>';
+				$str .= ' '.$sep.' <a href="'.$safeLinkUrl.'">'.$safeLinkText.'</a>';
 		}
 
 		$indexFileParts = explode("{endmeta}", file_get_contents(BP."/app/views/index.phtml"), 2);

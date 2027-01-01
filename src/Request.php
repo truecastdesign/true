@@ -270,8 +270,9 @@ class Request
 
 		if ($value !== null) {
 			$actualValue = $data->{$keys[0]};
-			if (is_callable($value))
-				return $value($actualValue);
+			$allowedPredicates = ['is_numeric', 'is_string', 'is_int', 'is_float', 'is_bool', 'is_array', 'ctype_digit', 'ctype_alpha', 'ctype_alnum'];
+			if ($value instanceof \Closure || (is_string($value) && in_array($value, $allowedPredicates, true)))
+				return (bool) $value($actualValue);
 			return $actualValue === $value;
 		}
 

@@ -22,34 +22,55 @@ class Functions
 		**/
 	public static function encrypt($str, $key)
 	{
-		$ivlen = openssl_cipher_iv_length($cipher="AES-128-CBC");
-		$iv = openssl_random_pseudo_bytes($ivlen);
-		$ciphertext_raw = openssl_encrypt($str, $cipher, $key, $options=OPENSSL_RAW_DATA, $iv);
-		$hmac = hash_hmac('sha256', $ciphertext_raw, $key, $as_binary=true);
-		return base64_encode( $iv.$hmac.$ciphertext_raw );
+		$encKey = hash_hkdf('sha256', (string) $key, 32, 'true-encrypt-v2');
+		$iv = random_bytes(12);
+		$tag = '';
+		$ciphertext = openssl_encrypt((string) $str, 'aes-256-gcm', $encKey, OPENSSL_RAW_DATA, $iv, $tag, '', 16);
+		if ($ciphertext === false) {
+			throw new \RuntimeException('Encryption failed.');
+		}
+		return 'v2:' . base64_encode($iv . $tag . $ciphertext);
 	}
 
 	/**
-		* Decrypt a string
+		* Decrypt a string (supports v2 AES-256-GCM and legacy AES-128-CBC+HMAC)
 		*
 		* @param $str encrypted text string
 		* @param $key private key
-		* @return plain text string
+		* @return string|false|null plain text string
 		* @author Daniel Baldwin
 		**/
 	public static function decrypt($str, $key)
 	{
-		$c = base64_decode($str);
-		$ivlen = openssl_cipher_iv_length($cipher="AES-128-CBC");
-		$iv = substr($c, 0, $ivlen);
-		$hmac = substr($c, $ivlen, $sha2len=32);
-		$ciphertext_raw = substr($c, $ivlen+$sha2len);
-		$original_plaintext = openssl_decrypt($ciphertext_raw, $cipher, $key, $options=OPENSSL_RAW_DATA, $iv);
-		$calcmac = hash_hmac('sha256', $ciphertext_raw, $key, $as_binary=true);
-		if (hash_equals($hmac, $calcmac))//PHP 5.6+ timing attack safe comparison
-		{
-			return $original_plaintext;
+		$str = (string) $str;
+		if (str_starts_with($str, 'v2:')) {
+			$raw = base64_decode(substr($str, 3), true);
+			if ($raw === false || strlen($raw) < 28) {
+				return false;
+			}
+			$iv = substr($raw, 0, 12);
+			$tag = substr($raw, 12, 16);
+			$ciphertext = substr($raw, 28);
+			$encKey = hash_hkdf('sha256', (string) $key, 32, 'true-encrypt-v2');
+			return openssl_decrypt($ciphertext, 'aes-256-gcm', $encKey, OPENSSL_RAW_DATA, $iv, $tag);
 		}
+
+		// Legacy AES-128-CBC+HMAC fallback (verify HMAC before decrypting)
+		$c = base64_decode($str, true);
+		$cipher = 'AES-128-CBC';
+		$ivlen = openssl_cipher_iv_length($cipher);
+		$sha2len = 32;
+		if ($c === false || strlen($c) <= $ivlen + $sha2len) {
+			return false;
+		}
+		$iv = substr($c, 0, $ivlen);
+		$hmac = substr($c, $ivlen, $sha2len);
+		$ciphertext_raw = substr($c, $ivlen + $sha2len);
+		$calcmac = hash_hmac('sha256', $ciphertext_raw, (string) $key, true);
+		if (!hash_equals($hmac, $calcmac)) {
+			return false;
+		}
+		return openssl_decrypt($ciphertext_raw, $cipher, (string) $key, OPENSSL_RAW_DATA, $iv);
 	}
 
 	/**
@@ -61,7 +82,8 @@ class Functions
 		**/
 	public static function genToken($length = 64)
 	{
-		return substr(bin2hex(openssl_random_pseudo_bytes($length)), 0, $length-1);
+		$length = max(1, (int) $length);
+		return substr(bin2hex(random_bytes((int) ceil($length / 2))), 0, $length);
 	}
 
 	/**
@@ -306,14 +328,8 @@ class Functions
 		$txt = str_replace(' >','>',$txt);
 		$txt = str_replace('< ','<',$txt);
 
-		# Transforms accents in html entities.
-		$txt = htmlentities($txt);
-
-		# We need some HTML entities back!
-		$txt = str_replace('&quot;','"',$txt);
-		$txt = str_replace('&lt;','<',$txt);
-		$txt = str_replace('&gt;','>',$txt);
-		#$txt = str_replace('&amp;','&',$txt);
+		# Escape HTML special characters to prevent XSS
+		$txt = htmlspecialchars($txt, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
 
 		$eol = "\n";
 

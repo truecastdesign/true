@@ -35,8 +35,9 @@ class Nonce
         $chars .= '1234567890';
  
         $unique = '';
+        $maxIndex = strlen($chars) - 1;
         for ($i = 0; $i < $length; $i++) {
-            $unique .= substr($chars, (rand() % (strlen($chars))), 1);
+            $unique .= $chars[random_int(0, $maxIndex)];
         }
  
         return $unique;

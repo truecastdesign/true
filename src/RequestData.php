@@ -20,7 +20,7 @@ class RequestData {
 
 	public function __set($name, $value)
 	{
-		if (strpos($name, "\0") !== false) 
+		if (strpos($name, "\0") !== false || $name === 'rawBody') 
 			return;
 		$this->$name = $value;
 	}
@@ -69,7 +69,7 @@ class RequestData {
 	}
 
 	public function dbField(string $key): ?string {
-		return isset($this->$key) ? preg_replace("/[^a-zA-Z0-9\-_ ]/", '', $this->$key) : null;
+		return isset($this->$key) ? preg_replace("/[^a-zA-Z0-9_]/", '', $this->$key) : null;
 	}
 
 	public function creditCard(string $key): ?string {

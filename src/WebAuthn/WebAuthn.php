@@ -570,8 +570,51 @@ class WebAuthn {
             }
         }
 
-        list($header, $payload, $hash) = $jwt;
-        $payload = Binary\ByteBuffer::fromBase64Url($payload)->getJson();
+        list($headerB64, $payloadB64, $signatureB64) = $jwt;
+        $headerObj = Binary\ByteBuffer::fromBase64Url($headerB64)->getJson();
+        if (!\is_object($headerObj) || empty($headerObj->x5c) || !\is_array($headerObj->x5c)) {
+            throw new WebAuthnException('FIDO Alliance Metadata Service JWT is missing x5c certificate chain');
+        }
+
+        // Verify the JWS signature using the x5c leaf certificate
+        $leafDer = \preg_replace('/\s+/', '', (string) $headerObj->x5c[0]);
+        $leafPem = "-----BEGIN CERTIFICATE-----\n" . \chunk_split($leafDer, 64, "\n") . "-----END CERTIFICATE-----\n";
+        $pubKey = \openssl_pkey_get_public($leafPem);
+        if ($pubKey === false) {
+            throw new WebAuthnException('Unable to parse x5c certificate from FIDO Alliance Metadata Service');
+        }
+
+        $algMap = [
+            'RS256' => OPENSSL_ALGO_SHA256,
+            'RS384' => OPENSSL_ALGO_SHA384,
+            'RS512' => OPENSSL_ALGO_SHA512,
+            'ES256' => OPENSSL_ALGO_SHA256,
+            'ES384' => OPENSSL_ALGO_SHA384,
+            'ES512' => OPENSSL_ALGO_SHA512,
+        ];
+        $alg = (string) ($headerObj->alg ?? '');
+        if (!isset($algMap[$alg])) {
+            throw new WebAuthnException('Unsupported JWS algorithm from FIDO Alliance Metadata Service: ' . $alg);
+        }
+
+        $sigBin = Binary\ByteBuffer::fromBase64Url($signatureB64)->getBinaryString();
+        if (\str_starts_with($alg, 'ES')) {
+            // Convert raw JWS (R||S) ECDSA signature to ASN.1 DER for openssl_verify
+            $partLen = (int) (\strlen($sigBin) / 2);
+            $r = \ltrim(\substr($sigBin, 0, $partLen), "\x00");
+            $s = \ltrim(\substr($sigBin, $partLen), "\x00");
+            if ($r === '' || (\ord($r[0]) & 0x80)) $r = "\x00" . $r;
+            if ($s === '' || (\ord($s[0]) & 0x80)) $s = "\x00" . $s;
+            $derR = "\x02" . \chr(\strlen($r)) . $r;
+            $derS = "\x02" . \chr(\strlen($s)) . $s;
+            $sigBin = "\x30" . \chr(\strlen($derR . $derS)) . $derR . $derS;
+        }
+
+        if (\openssl_verify($headerB64 . '.' . $payloadB64, $sigBin, $pubKey, $algMap[$alg]) !== 1) {
+            throw new WebAuthnException('Invalid JWS signature from FIDO Alliance Metadata Service');
+        }
+
+        $payload = Binary\ByteBuffer::fromBase64Url($payloadB64)->getJson();
 
         $count = 0;
         if (\is_object($payload) && \property_exists($payload, 'entries') && \is_array($payload->entries)) {
@@ -634,11 +677,15 @@ class WebAuthn {
 
         // extract host from origin
         $host = \parse_url($origin, PHP_URL_HOST);
-        $host = \trim($host, '.');
+        if (!\is_string($host) || $host === '') {
+            return false;
+        }
+        $host = \strtolower(\trim($host, '.'));
+        $rpId = \strtolower(\trim((string) $this->_rpId, '.'));
 
         // The RP ID must be equal to the origin's effective domain, or a registrable
-        // domain suffix of the origin's effective domain.
-        return \preg_match('/' . \preg_quote($this->_rpId) . '$/i', $host) === 1;
+        // domain suffix (on a dot boundary) of the origin's effective domain.
+        return $host === $rpId || \str_ends_with($host, '.' . $rpId);
     }
 
     /**

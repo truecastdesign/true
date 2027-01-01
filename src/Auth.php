@@ -131,10 +131,22 @@ class Auth
 	**/
 	public function checkToken($token)
 	{
-		if( strpos(file_get_contents($this->bearerTokensFile), $token) !== false)
-			return true;
-		else
+		if (!is_string($token) || $token === '' || !is_file($this->bearerTokensFile)) {
 			return false;
+		}
+
+		$lines = file($this->bearerTokensFile, FILE_IGNORE_NEW_LINES | FILE_SKIP_EMPTY_LINES);
+		if (!is_array($lines)) {
+			return false;
+		}
+
+		foreach ($lines as $storedToken) {
+			if ($storedToken !== '' && hash_equals($storedToken, $token)) {
+				return true;
+			}
+		}
+
+		return false;
 	}
 
 	/** 
@@ -152,18 +164,11 @@ class Auth
 
 	public function setSessionToken()
 	{
-		if(PHP_SESSION_ACTIVE != session_status()) {
+		if (PHP_SESSION_ACTIVE != session_status()) {
 			session_start();
 		}
-			
-		if (function_exists('openssl_random_pseudo_bytes')) {
-			$random = bin2hex(openssl_random_pseudo_bytes(32, $secure));
-			# set session authenticity token
-			return $_SESSION[$this->csrfSession] = $random;
-		}  	
-		else {
-			trigger_error('The function openssl_random_pseudo_bytes is not available in PHP!',256);
-		}
+
+		return $_SESSION[$this->csrfSession] = bin2hex(random_bytes(32));
 	}
 
 	/**
@@ -181,7 +186,7 @@ class Auth
 		
 		if (!file_exists($this->jwtPrivateKey)) {			
 			$privateKey = $this->genToken();
-			$App->writeConfig($this->jwtPrivateKey, ['privateKey'=>$privateKey]);			
+			$this->App->writeConfig($this->jwtPrivateKey, ['privateKey'=>$privateKey]);			
 		} else {
 			$config = parse_ini_file($this->jwtPrivateKey);
 			$privateKey = $config['privateKey'];
@@ -189,13 +194,19 @@ class Auth
 
 		$token = \True\JWT::encode($payload, $privateKey);
 
-		$secure = $this->App->config->site->secure;
+		$secure = (bool) ($this->App->config->site->secure ?? true);
 
 		if (is_null($cookie)) {
 			$cookie = $this->jwtSession;
 		}
 
-		setcookie($cookie, $token, time()+31557600, "/", "", $secure, true);
+		setcookie($cookie, $token, [
+			'expires' => time() + (7 * 24 * 60 * 60),
+			'path' => '/',
+			'secure' => $secure,
+			'httponly' => true,
+			'samesite' => 'Lax',
+		]);
 		
 		return $token;
 	}
@@ -206,7 +217,7 @@ class Auth
 			$cookie = $this->jwtSession;
 		}
 		
-		$token = $_COOKIE[$cookie];
+		$token = $_COOKIE[$cookie] ?? '';
 		if (empty($token)) {
 			return false;
 		}
@@ -217,12 +228,12 @@ class Auth
 		try {
 			$payload = JWT::decode($token, $privateKey, ['HS256']);
 			
-			if (!is_numeric($payload->id)) {
+			if (!isset($payload->id) || !is_numeric($payload->id)) {
 				throw new \Exception("Can’t find user id!");
 			}
 
-			if (!isset($payload->exp)) {
-				return $payload->id;
+			if (!isset($payload->exp) || !is_numeric($payload->exp)) {
+				throw new \Exception("Token is missing expiration!");
 			}
 
 			if ($payload->exp < time()) {
@@ -242,8 +253,14 @@ class Auth
 			$cookie = $this->jwtSession;
 		}
 
-		$secure = $this->App->config->site->secure;
-		setcookie("ikje", '', time()-2, "/", "", $secure, true);
+		$secure = (bool) ($this->App->config->site->secure ?? true);
+		setcookie($cookie, '', [
+			'expires' => time() - 3600,
+			'path' => '/',
+			'secure' => $secure,
+			'httponly' => true,
+			'samesite' => 'Lax',
+		]);
 	}
 
 	/**
@@ -263,7 +280,10 @@ class Auth
 	*/
 	public function authenticate(array $params)
 	{
-		extract($params);
+		$type = $params['type'] ?? null;
+		$username = $params['username'] ?? null;
+		$password = $params['password'] ?? null;
+		$token = $params['token'] ?? null;
 		
 		if (isset($type)) {
 			switch ($type) {
@@ -333,14 +353,14 @@ class Auth
 						if(PHP_SESSION_ACTIVE != session_status()) {
 							session_start();
 						}
-						$sessionToken = $_SESSION[$this->csrfSession];	
+						$sessionToken = $_SESSION[$this->csrfSession] ?? '';	
 
 						# check session authenticity token
-						if ($sessionToken === false or empty($sessionToken)) {
+						if (!is_string($sessionToken) || $sessionToken === '' || !is_string($token) || $token === '') {
 							return false;
 						}
 
-						if ($sessionToken != $token) {
+						if (!hash_equals($sessionToken, $token)) {
 							return false;
 						}
 
@@ -482,21 +502,26 @@ class Auth
 	 */
 	public function getUser(array $params)
 	{
-		extract($params);
+		$user_id = $params['id'] ?? $params['user_id'] ?? null;
+		$rawFields = $params['fields'] ?? '';
 
-		if (is_numeric($id)) {
-			$user_id = $id;
-		} 
-
-		if (!isset($fields) OR empty($fields)) {
-			$fields = '*';
+		$allowedFields = ['user_id', 'username', 'token', 'created', 'updated'];
+		if (empty($rawFields) || trim((string) $rawFields) === '*') {
+			$fields = implode(', ', $allowedFields);
+		} else {
+			$requested = array_map('trim', explode(',', (string) $rawFields));
+			$safe = array_intersect($requested, $allowedFields);
+			if (empty($safe)) {
+				throw new \InvalidArgumentException("No valid fields requested.");
+			}
+			$fields = implode(', ', $safe);
 		}
 		
 		if (is_numeric($user_id)) {
 			$DB = new \PDO('sqlite:'.$this->loginTokensDb);
 			$dbRes = $DB->prepare('select '.$fields.' from auth where user_id=?');
-			$dbRes->execute([$user_id]);
-			return $dbRes->fetch(PDO::FETCH_OBJ);
+			$dbRes->execute([(int) $user_id]);
+			return $dbRes->fetch(\PDO::FETCH_OBJ);
 		}
 	}
 
@@ -507,7 +532,7 @@ class Auth
 	*/
 	public function logoutUser(array $params)
 	{
-		extract($params);
+		$token = $params['token'] ?? null;
 
 		if (!isset($token)) {
 			trigger_error("No user token provided!", 256);
